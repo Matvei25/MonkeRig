@@ -162,17 +162,17 @@ func _physics_process(dt: float) -> void:
 
 	match mode:
 		Mode.WANDER:
-			if dist_p < 1.4 and randf() < dt * 0.8:
-				mode = Mode.FLEE
+			if dist_p < 0.9 and randf() < dt * 0.25:
+				target = position + to_p.normalized() * -3.0
 		Mode.FOLLOW:
 			if pl != null:
-				if dist_p > 2.2:
+				if dist_p > 3.2:
 					target = Vector3(pl.global_position.x, 0.0, pl.global_position.z)
-				elif dist_p < 1.1:
+				elif dist_p < 2.4:
 					var d := to_p / maxf(dist_p, 0.01)
 					target = position + Vector3(d.x, 0.0, d.z) * 3.0
 		Mode.FLEE:
-			if pl != null and dist_p < 4.0:
+			if pl != null and dist_p < 2.8:
 				var d := to_p / maxf(dist_p, 0.01)
 				target = position + Vector3(d.x, 0.0, d.z) * 5.0
 			elif t - slap_t > 5.0 and randf() < dt * 0.25:
