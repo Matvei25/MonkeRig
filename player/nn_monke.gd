@@ -1,19 +1,16 @@
 extends Node3D
-## Monke bot driven by the perceptron from gorilla-nn (assets/nn/walk_net.json,
-## 17 → 16 → 16 → 4, tanh): its four outputs ARE the limbs — forward/up targets for
-## each hand. The hands go exactly where the net points them; the body is a small free
-## physics mass (gravity, pull toward planted hands, leaping, knockbacks). Running,
-## jumping and brawling all come out of the hand physics + contact, not animation.
-## A thin steering layer only feeds the net a target (chase a bot when aggressive,
-## run away when scared, wander otherwise) and lets hand swings count as punches.
+## Monke bot driven by its own perceptron (grown from gorilla-nn walk_net to
+## 20 → 32 → 32 → 5, tanh). No roles, no steering: the net sees the nearest brother,
+## the player, its velocity, hands and clock, and outputs the four hand targets
+## (fwd/up each) plus its own turn. Bodies are free little physics masses — walking,
+## leaping, brawling, herd habits all come out of that + reward/punishment.
 
 const NET_SCRIPT := preload("res://player/nn_net.gd")
 const WEIGHTS := "res://assets/nn/walk_net.json"
-const BRAIN_SHAPE := [17, 32, 32, 4]  # большой мозг: 17 → 32 → 32 → 4
+const BRAIN_SHAPE := [20, 32, 32, 5]  # 20 входов → 32 → 32 → 5 выходов (5-й — поворот)
 
 const ARENA_HALF := 9.0
 const SPEED := 4.5
-const CATCH_RADIUS := 0.95
 const HAND_SPEED := 7.0
 const REST_DIST := 0.28
 const PULL_ACCEL := 28.0
@@ -33,7 +30,6 @@ const HIT_SPEED := 2.2
 
 @export var bot_name := "Нейро-монки"
 @export var fur_color := Color(0.55, 0.72, 1.0)
-@export var aggression := 0.55  # >0.5 — лезет драться с другими ботами
 
 var net: RefCounted
 var avatar: MonkeAvatar
@@ -45,7 +41,6 @@ var hands: Array = [Vector3.ZERO, Vector3.ZERO]
 var prev_hands: Array = [Vector3.ZERO, Vector3.ZERO]
 var hand_vel: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
 var attached: Array = [false, false]
-var target := Vector3.ZERO
 var obstacles: Array = []  # [Vector2(x, z), radius]
 
 var scared_t := 0.0
@@ -102,7 +97,6 @@ func reset(p: Vector3) -> void:
 	prev_hands[1] = hands[1]
 	attached[0] = true
 	attached[1] = true
-	_new_target()
 	_pose()
 
 
@@ -125,41 +119,43 @@ func _nearest_bot(max_d := 12.0) -> Node3D:
 	return best
 
 
-func _new_target() -> void:
-	for attempt in 24:
-		var p := Vector3(randf_range(-ARENA_HALF, ARENA_HALF), 0.0, randf_range(-ARENA_HALF, ARENA_HALF))
-		if Vector2(p.x - position.x, p.z - position.z).length() < 3.0:
-			continue
-		var ok := true
-		for o in obstacles:
-			if Vector2(p.x - o[0].x, p.z - o[0].y).length() < o[1] + 0.8:
-				ok = false
-				break
-		if ok:
-			target = p
-			return
-	target = Vector3(-position.x, 0.0, -position.z)
-
-
-## 17 inputs: where the target is, our velocity, where the hands are, clock.
-func sense(flat: Vector3, dist: float) -> Array:
+## 20 inputs, всё относительно тела: где ближайший собрат, где игрок, своя скорость,
+## руки, позиция на карте, часы.
+func sense(foe, pl) -> Array:
 	var inv := global_transform.basis.inverse()
-	var d := inv * flat
-	if d.length() > 0.001:
-		d = d.normalized()
+	var db := Vector3.ZERO
+	var dbd := 20.0
+	if foe != null:
+		db = foe.global_position - global_position
+		db.y = 0.0
+		dbd = db.length()
+		if dbd > 0.001:
+			db /= dbd
+	var dp := Vector3.ZERO
+	var dpd := 20.0
+	if pl != null:
+		dp = pl.global_position - global_position
+		dp.y = 0.0
+		dpd = dp.length()
+		if dpd > 0.001:
+			dp /= dpd
+	var lb := inv * db
+	var lp := inv * dp
 	var v := inv * vel
-	var ang := atan2(d.z, d.x)
+	var ang_b := atan2(lb.z, lb.x)
+	var ang_p := atan2(lp.z, lp.x)
 	var l: Vector3 = to_local(hands[0])
 	var r: Vector3 = to_local(hands[1])
 	return [
-		d.x, d.z,
-		clampf(dist, 0.0, 20.0) / 20.0,
+		lb.x, lb.z, clampf(dbd, 0.0, 20.0) / 20.0,
+		lp.x, lp.z, clampf(dpd, 0.0, 20.0) / 20.0,
+		cos(2.0 * ang_b), sin(2.0 * ang_b),
+		cos(2.0 * ang_p), sin(2.0 * ang_p),
 		v.x / SPEED, v.z / SPEED,
-		cos(2.0 * ang), sin(2.0 * ang),
 		l.z, l.y, 1.0 if attached[0] else 0.0,
 		r.z, r.y, 1.0 if attached[1] else 0.0,
 		position.x / ARENA_HALF, position.z / ARENA_HALF,
-		sin(TAU * t / STEP_PERIOD), cos(TAU * t / STEP_PERIOD),
+		sin(TAU * t / STEP_PERIOD),
 	]
 
 
@@ -175,18 +171,10 @@ func _physics_process(dt: float) -> void:
 		_pose_flail()
 		return
 
-	_steer()
-
-	# --- the perceptron decides where each hand goes (its 4 outputs = 2 hands x fwd/up) ---
-	var to := target - global_position
-	to.y = 0.0
-	var flat := Vector3(to.x, 0.0, to.z)
-	var dist := flat.length()
-	if dist > 0.001:
-		yaw = lerp_angle(yaw, atan2(flat.x, flat.z), clampf(dt * 5.0, 0.0, 1.0))
+	# --- the perceptron decides everything: hands (4 outputs) + turn (5th) ---
+	_brain_out = net.forward(sense(_nearest_bot(), _get_player()))
+	yaw += clampf(float(_brain_out[4]), -1.0, 1.0) * 4.5 * dt
 	rotation = Vector3(0.0, yaw, 0.0)
-
-	_brain_out = net.forward(sense(flat, dist))
 	var goals: Array[Vector3] = []
 	for i in 2:
 		var fwd := float(_brain_out[i * 2]) * MAX_FWD
@@ -279,25 +267,6 @@ func _physics_process(dt: float) -> void:
 
 	_slap_check()
 	_pose()
-
-
-## Target for the net: chase a bot when aggressive, flee when scared, else wander.
-func _steer() -> void:
-	if scared_t > 0.0:
-		var pl = _get_player()
-		var from := Vector3.ZERO
-		if pl != null:
-			from = pl.global_position - global_position
-		from.y = 0.0
-		if from.length() > 0.01:
-			target = position + Vector3(-from.x, 0.0, -from.z) / from.length() * 6.0
-		return
-	var foe := _nearest_bot()
-	if aggression > 0.5 and foe != null:
-		target = Vector3(foe.global_position.x, 0.0, foe.global_position.z)
-		return
-	if Vector3(target.x - position.x, 0.0, target.z - position.z).length() < CATCH_RADIUS:
-		_new_target()
 
 
 func _slap_check() -> void:
