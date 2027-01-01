@@ -34,7 +34,7 @@ const ARM_STEPS := [1.0, 1.1, 1.2, 1.3, 1.4, 1.5]
 var loco := GorillaLocomotion.new()
 var vr := false
 var curl: Array = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]  # [grip, trigger, thumb] per hand
-var flat_local: Array[Vector3] = [Vector3(-0.28, -0.3, -0.45), Vector3(0.28, -0.3, -0.45)]
+var flat_local: Array[Vector3] = [Vector3(-0.20, -0.22, -0.50), Vector3(0.20, -0.22, -0.50)]
 var flat_basis: Array[Basis] = [Basis.IDENTITY, Basis.IDENTITY]
 var look_yaw := 0.0
 var look_pitch := 0.0
@@ -210,6 +210,9 @@ func _physics_process(dt: float) -> void:
 		res = loco.step(global_position, targets, global_position, dt + _stale_dt)
 		_stale_dt = 0.0
 	_last_targets = targets
+	for i in 2:
+		_hand_vel[i] = (targets[i] - _hand_prev[i]) / maxf(dt, 1e-4)
+		_hand_prev[i] = targets[i]
 	var ice := loco.any_touching() and on_ice()
 	_push_body((res["move"] as Vector3) * (ice_grip if ice else 1.0))  # ice: hands barely steer
 	var stop: bool = res["stop"]
@@ -218,8 +221,9 @@ func _physics_process(dt: float) -> void:
 		stop = false
 	elif stop:
 		velocity = Vector3.ZERO
+	_hand_strikes()
 	if res["jump"] != null:
-		velocity = res["jump"]
+		velocity = _balance_jump(res["jump"])
 	if not stop or res["jump"] != null:
 		velocity.y -= gravity * dt
 		move_and_slide()
@@ -228,6 +232,92 @@ func _physics_process(dt: float) -> void:
 			var along := velocity - n * velocity.dot(n)
 			var slow := (ice_friction if ice or on_ice() else body_friction) * gravity * n.y * dt
 			velocity -= along if along.length() <= slow else along.normalized() * slow
+	_update_grab(dt)
+
+
+## Pushing off a loose body (the ragdoll): the rig only gets the share of speed its mass can
+## buy, and the body is kicked with the rest of the momentum. Otherwise a grabbed ragdoll makes
+## the rig fly away forever.
+const PLAYER_MASS := 60.0
+const STRIKE_TRANSFER := 0.9  ## how much of the hand's speed a slapped loose body takes
+var _hand_prev: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
+var _hand_vel: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
+
+
+## Slap: a hand that hits a loose body shoves it with (most of) the hand's own speed.
+func _hand_strikes() -> void:
+	for i in 2:
+		if not loco.touching[i]:
+			continue
+		var b := _loose_body_at(loco.hand_pos[i])
+		if b == null:
+			continue
+		var v: Vector3 = _hand_vel[i]
+		if v.length() < 0.8:
+			continue
+		var to_body := b.global_position - loco.hand_pos[i]
+		if to_body.length_squared() < 1e-6 or v.dot(to_body.normalized()) <= 0.0:
+			continue  # the hand is not moving into the body
+		b.linear_velocity = (b.linear_velocity + v * STRIKE_TRANSFER).limit_length(10.0)
+		b.angular_velocity += Vector3.UP.cross(v) * 0.2
+		b.sleeping = false
+
+
+func _balance_jump(jump: Vector3) -> Vector3:
+	var body: RigidBody3D = null
+	for i in 2:
+		if not loco.touching[i]:
+			continue
+		var b := _loose_body_at(loco.hand_pos[i])
+		if b == null:
+			return jump  # a hand still on solid geometry: normal push-off
+		body = b
+	if body == null:
+		return jump
+	var m: float = maxf(body.mass, 0.05)
+	var share: float = 2.0 * m / (PLAYER_MASS + m)
+	var kick: Vector3 = -jump * (2.0 * PLAYER_MASS / (PLAYER_MASS + m))
+	body.linear_velocity = (body.linear_velocity + kick).limit_length(10.0)
+	body.angular_velocity *= 0.7
+	body.sleeping = false
+	return jump * share
+
+
+func _loose_body_at(at: Vector3) -> RigidBody3D:
+	var sh := SphereShape3D.new()
+	sh.radius = HAND_RADIUS + 0.07
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = sh
+	q.transform = Transform3D(Basis.IDENTITY, at)
+	q.collision_mask = WORLD_MASK
+	q.exclude = [get_rid()]
+	for r in get_world_3d().direct_space_state.intersect_shape(q, 8):
+		var c: Variant = r["collider"]
+		if c is RigidBody3D and c.is_in_group("loose_body"):
+			return c
+	return null
+
+
+## Grabbing: grip in VR, hold E on PC. Grabbable things sit in the "grabbable" group and expose
+## try_grab(hand, hand_pos, hand_basis) / drag_grab(hand, hand_pos, dt) / release_grab(hand).
+var _held: Array = [null, null]
+
+
+func _update_grab(dt: float) -> void:
+	for i in 2:
+		var want: bool = (float(curl[i][0]) > 0.3) if vr else Input.is_key_pressed(KEY_E)
+		var node: Variant = _held[i]
+		if node != null and (not is_instance_valid(node) or not want):
+			node.release_grab(i)
+			_held[i] = null
+			node = null
+		if node != null:
+			node.drag_grab(i, loco.hand_pos[i], dt)
+		elif want:
+			for g in get_tree().get_nodes_in_group("grabbable"):
+				if g.try_grab(i, loco.hand_pos[i], hand_transform(i).basis):
+					_held[i] = g
+					break
 
 
 ## Arm pushes move the body, but the BODY (capsule under the head) can't be shoved into the

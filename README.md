@@ -1,4 +1,4 @@
-# MonkeRig-GodotGorillaLocomotion-Port
+# MonkeRig
 
 ![The monke on the spawn floor](docs/screenshot.png)
 

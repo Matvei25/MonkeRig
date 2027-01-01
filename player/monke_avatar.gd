@@ -50,12 +50,25 @@ func _ready() -> void:
 			_curl[i].append([b, d.cross(palm).normalized(), n == "Thumb."])
 
 
+const FUR_TINT := preload("res://player/fur_tint.gdshader")
+const SKIN_MASK := preload("res://assets/models/monke_skin_mask.png")
+
+
 ## Matte, crisp-pixel materials (own copies, so each monke can have its own fur colour).
+## A fur colour only tints the fur: the face island of the atlas stays natural (fur_tint.gdshader).
 func _flat_look() -> void:
 	for mi: MeshInstance3D in model.find_children("*", "MeshInstance3D", true, false):
 		for s in mi.mesh.get_surface_count():
 			var m := mi.mesh.surface_get_material(s) as BaseMaterial3D
 			if m == null:
+				continue
+			if fur_color != Color.WHITE and m.albedo_texture != null:
+				var sh := ShaderMaterial.new()
+				sh.shader = FUR_TINT
+				sh.set_shader_parameter("albedo_tex", m.albedo_texture)
+				sh.set_shader_parameter("skin_mask", SKIN_MASK)
+				sh.set_shader_parameter("tint", fur_color)
+				mi.set_surface_override_material(s, sh)
 				continue
 			var c := m.duplicate() as BaseMaterial3D
 			c.roughness = 1.0

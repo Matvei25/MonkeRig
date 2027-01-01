@@ -47,7 +47,7 @@ func _physics_process(dt: float) -> void:
 		_phase += dt * STROKES_PER_SEC * walk
 		_set_hands(_stroke(-0.28, _phase), _stroke(0.28, _phase + 0.5))
 	else:
-		_set_hands(Vector3(-0.28, -0.3, -0.45), Vector3(0.28, -0.3, -0.45))
+		_set_hands(Vector3(-0.20, -0.22, -0.50), Vector3(0.20, -0.22, -0.50))
 
 
 ## One arm-walk cycle: half pulling back along the ground, half swinging forward through the air.
