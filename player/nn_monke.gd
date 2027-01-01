@@ -72,6 +72,13 @@ func _ready() -> void:
 	if net == null:
 		push_warning("bot: no weights at " + WEIGHTS)
 		net = NET_SCRIPT.new()
+	# каждый бот — своя мутация того же перцептрона: у всех разные походки и закидоны
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	var wild := rng.randf_range(0.08, 0.45)
+	net.mutate(rng, wild, rng.randf_range(0.2, 0.7))
+	if rng.randf() < 0.25:
+		net.mutate(rng, 0.9, 1.2)  # изредка совсем слетевший мозг
 	obstacles = [
 		[Vector2(-2.2, -3.0), 0.8], [Vector2(-3.3, -3.6), 0.8], [Vector2(-4.4, -4.6), 1.6],
 		[Vector2(3.0, -5.0), 0.5], [Vector2(5.4, -5.0), 0.5], [Vector2(-5.0, 2.0), 0.5],
