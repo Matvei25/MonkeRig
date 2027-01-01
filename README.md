@@ -2,116 +2,151 @@
 
 ![The monke on the spawn floor](docs/screenshot.png)
 
-A starter project for making your own gorilla-movement VR monke game in **Godot 4.7**.
-You get the monke, the arm-swinging movement and a small test map. Everything else is yours to build.
+VR-песочница с гориллой-локомоушеном на **Godot 4.7**: хватаешься руками за всё, что
+попадётся, и летаешь. Форк проекта
+[tehrealaju-svg/MonkeRig-GodotGorillaLocomotion-Port](https://github.com/tehrealaju-svg/MonkeRig-GodotGorillaLocomotion-Port)
+(Banana Quest / Ambrose). В тестовой карте есть рэгдолл-мо́нки, которого можно таскать и
+шлёпать, нейро-горилла, которая ходит сама, и покраска меха.
 
-## Open it
+## ⚠️ Про вайбкод
 
-1. Download [Godot 4.7.x](https://godotengine.org/download) (the standard version, not .NET).
-2. Download this project: **Code > Download ZIP** on GitHub and unzip it, or clone it:
+База — монки-модель, локомоушен и простой игрок — написана **людьми** (Ambrose / Banana Quest,
+порт от Another Axiom), это MIT/CC BY 4.0.
+
+А вот **всё, что добавлено сверху, — вайбкод**: писалось в паре с ИИ-агентом (Hermes / Юсикс),
+собиралось на живую, без ручной вычитки. Работает, но качество — как повезёт:
+
+- `statue.gd` — рэгдолл-мо́нки на RigidBody3D, захват и лещи (целиком вайбкод; известный баг —
+  джиттер суставов, если трясти)
+- `player/monke_player.gd` — добавленные куски: `_hand_strikes()`, `_balance_jump()`,
+  `loose_body_at()` — как игрок interacts с рэгдоллом (вайбкод)
+- `player/fur_tint.gdshader`, `assets/models/monke_skin_mask.png` — покраска меха с маской
+  (морда и живот остаются натуральными) — вайбкод
+- `player/nn_monke.gd`, `player/nn_net.gd`, `assets/nn/*.json` — нейро-горилла (MLP 17→16→16→4,
+  веса эволюционированы в отдельном проекте gorilla-nn) — вайбкод
+- `build.sh`, `export_presets.cfg` (пресет Quest, пакет `com.ysix.monkerig`),
+  правки `project.godot` и `main.tscn` — вайбкод
+- `player/loose_body.tres`, `statue.tscn` — тоже вайбкод
+- `assets/models/monke_banana.glb` — исходная модель-бэкап, не вайбкод
+
+Оригинальные файлы (руками Ambrose): `player/gorilla_locomotion.gd`, `player/monke_avatar.gd`,
+`player/desktop_controls.gd` (1 строчка изменена), остальная часть `monke_player.gd`,
+`main.tscn` (базовая карта), `assets/models/monke.glb` (до перекраски).
+
+## Открыть проект
+
+1. Поставить [Godot 4.7.x](https://godotengine.org/download) (стандартную, не .NET).
+2. Скачать репо (Code → Download ZIP) или склонировать:
 
    ```
-   git clone https://github.com/tehrealaju-svg/MonkeRig-GodotGorillaLocomotion-Port.git
+   git clone https://github.com/Matvei25/MonkeRig.git
    ```
 
-3. Start Godot, click **Import**, pick the `project.godot` file, then **Import & Edit**.
-4. Press **F5** to play.
+3. Godot → **Import** → выбрать `project.godot` → **Import & Edit**.
+4. **F5**.
 
-## Play on PC VR (PCVR)
+## Играть
 
-1. Connect your headset to the PC: Quest Link / Air Link, or SteamVR.
-2. Make that app the **active OpenXR runtime** (in the Meta Quest Link app or SteamVR settings).
-3. Press **F5** in Godot. Put the headset on and push yourself around with your hands.
+### В шлеме (PCVR)
 
-Right stick turns. Click the left stick to make your arms longer.
+1. Подключить Quest через Quest Link / Air Link или SteamVR.
+2. Сделать нужный рантайм активным OpenXR-рантаймом.
+3. F5 в Godot. Правая палочка — поворот, клик левой палочки — удлинить руки.
 
-## Play without a headset
+### Без шлема (отладка на ПК)
 
-If no headset is connected, the game runs in a window. To force this even with a headset plugged in,
-run Godot with `--xr-mode off` (or add it under **Debug > Customize Run Instances**).
+Если шлема нет, игра сама запустится окном (принудительно: `--xr-mode off`).
 
-| Key | Does |
+| Клавиша | Что делает |
 |---|---|
-| Click | grab the mouse (Esc lets go) |
-| Mouse | look |
-| W / S | arm-walk forward / back |
-| Space | hop |
-| L | longer arms |
-| R | respawn |
+| Клик | захватить мышь (Esc отпустить) |
+| Мышь | смотреть |
+| W / S | шагать руками вперёд / назад |
+| Space | прыжок |
+| E | взять / отпустить рэгдолла (держать) |
+| L | длинные руки |
+| R | респавн |
 
-This is only for testing your map. Climbing needs real hands.
+## Собрать APK для Quest
 
-## Put it on a Quest (standalone APK)
+Разово:
 
-One-time setup:
+1. **Export templates** в Godot: Editor → Manage Export Templates → Download and Install.
+2. Android SDK + JDK 17 (Editor Settings → Export → Android: пути к SDK и Java).
+   [Гайд Godot](https://docs.godotengine.org/en/stable/tutorials/export/exporting_for_android.html).
+3. Project → Install Android Build Template.
+4. AssetLib → **Godot OpenXR Vendors** (уже лежит в `addons/godotopenxrvendors/`, 5.1.0).
+5. Developer Mode на шлеме + разрешить USB-отладку.
 
-1. **Export templates:** in Godot, **Editor > Manage Export Templates > Download and Install**.
-2. **Android tools:** install [Android Studio](https://developer.android.com/studio) (for the Android SDK)
-   and **JDK 17**. In **Editor > Editor Settings > Export > Android**, set *Android SDK Path* and *Java SDK Path*.
-   Godot's full guide: [Exporting for Android](https://docs.godotengine.org/en/stable/tutorials/export/exporting_for_android.html).
-3. **Android build template:** **Project > Install Android Build Template**.
-4. **OpenXR vendors plugin:** open the **AssetLib** tab, search **Godot OpenXR Vendors**, download and install it
-   (it lands in `addons/godotopenxrvendors/`), then restart Godot. Banana Quest uses version 5.1.0.
-5. **Headset:** turn on [Developer Mode](https://developer.oculus.com/documentation/native/android/mobile-device-setup/),
-   plug the Quest into the PC with USB and accept *Allow USB debugging* inside the headset.
+Сборка:
 
-Then:
+```
+./build.sh
+```
 
-1. **Project > Export**, select the **Quest** preset (it is already set up).
-2. Change **Package > Unique Name** from `com.example.monkegame` to your own, and change the name too.
-3. Click **Export Project**, keep *Export With Debug* ticked, and save the `.apk`.
-4. Install it with [SideQuest](https://sidequestvr.com/) or `adb install monkegame.apk`.
-   It shows up in the headset's app library under *Unknown Sources*.
+Скрипт зовёт Godot headless с пресетом **Quest** и кладёт `build/MonkeRig.apk` (пакет
+`com.ysix.monkerig`). Ставить: `adb install build/MonkeRig.apk` или через SideQuest
+(появится в Unknown Sources).
 
-A release build for a store needs your own signing key. **Never upload your keystore or its password to GitHub.**
+Нужен свой keystore — `build/release.keystore` (алиас `gorillavr`) уже настроен в пресете,
+но в git не попадает. **Никогда не лей keystore и пароль в GitHub.**
 
-## What's in here
+## Что в репозитории
 
-| File | What it is |
-|---|---|
-| `main.tscn` | the test map. Open it and move things around |
-| `player/monke_player.tscn` | the whole player. Drop it into any scene of yours |
-| `player/gorilla_locomotion.gd` | the movement maths |
-| `player/monke_player.gd` | the VR rig, collisions and turning |
-| `player/monke_avatar.gd` | the monke body: arms, fingers, head |
-| `player/desktop_controls.gd` | keyboard test controls |
-| `assets/models/` | the monke model and texture |
-
-**Making a map:** anything you want to touch needs a `StaticBody3D` with a `CollisionShape3D`, on physics layer 1
-(the default). A mesh on its own is just a picture. Copy one of the boxes in `main.tscn` to start.
-
-**Ice:** add metadata `surface` = `ice` (a String) to a `StaticBody3D`.
-**Slippery walls:** add metadata `slip` (a float, 1.0 = very slippery).
-
-## Tweak the movement
-
-Open `player/monke_player.tscn`, click **MonkePlayer**, and change the values in the Inspector.
-
-| Value | Default | Effect |
+| Файл | Что это | Чей |
 |---|---|---|
-| Jump Multiplier | 1.2 | bigger = stronger flings |
-| Max Jump Speed | 6.5 | the speed cap for a fling (m/s) |
-| Velocity Limit | 0.4 | pushes slower than this do not fling |
-| Max Arm Length | 1.5 | how far a hand can reach from your head (m) |
-| Arm Length | 1.0 | reach multiplier |
-| Slide Factor | 0.03 | how much planted hands slide |
-| Gravity | 9.81 | lower = floatier |
-| Body Friction | 0.6 | how fast you stop sliding on the ground |
-| Turn Mode | SNAP | SNAP, SMOOTH or NONE |
+| `main.tscn` | тестовая карта: пол, ящики, стена, лёд, дерево, Statue, NNGorilla | база Ambrose + вайбкод |
+| `player/monke_player.tscn` | весь игрок, кидается в любую сцену | Ambrose |
+| `player/gorilla_locomotion.gd` | математика локомоушена | Ambrose (порт Another Axiom) |
+| `player/monke_player.gd` | VR-риг, коллизии, поворот + работа с рэгдоллом | Ambrose + вайбкод |
+| `player/monke_avatar.gd` | тело монки: руки, пальцы, голова | Ambrose + вайбкод (покраска) |
+| `player/desktop_controls.gd` | управление с клавиатуры | Ambrose |
+| `player/fur_tint.gdshader` | шейдер покраски меха по маске | вайбкод |
+| `player/nn_monke.gd` + `nn_net.gd` | нейро-горилла: мозг + ходьба на руках | вайбкод |
+| `assets/nn/walk_net.json`, `best_net.json` | веса MLP (17→16→16→4) | вайбкод (gorilla-nn) |
+| `statue.gd` / `statue.tscn` | рэгдолл-мо́нки: 5 RigidBody3D, суставы, захват | вайбкод |
+| `player/loose_body.tres` | физический материал рэгдолла | вайбкод |
+| `assets/models/` | monke.glb, текстуры, маска, monke_banana.glb (бэкап) | Ambrose, маска — вайбкод |
+| `build.sh` | сборка APK | вайбкод |
+| `addons/godotopenxrvendors/` | OpenXR-вендоры (Meta, Khronos, Pico...) | Godot |
 
-Fur colour: click **MonkeAvatar** and change **Fur Color**.
+## Сделать свою карту
+
+Трогать можно только `StaticBody3D` с `CollisionShape3D` на слое физики 1 (дефолт). Меш без
+коллизии — просто картинка. Копируй любой ящик из `main.tscn`.
+
+- **Лёд:** metadata `surface` = `ice` (String) на StaticBody3D.
+- **Скользкие стены:** metadata `slip` (float, 1.0 = очень скользко).
+
+## Тюнинг движения
+
+`player/monke_player.tscn` → **MonkePlayer** → инспектор:
+
+| Параметр | Дефолт | Что делает |
+|---|---|---|
+| Jump Multiplier | 1.2 | больше = сильнее бросает |
+| Max Jump Speed | 6.5 | потолок скорости броска, м/с |
+| Velocity Limit | 0.4 | толчки медленнее не бросают |
+| Max Arm Length | 1.5 | докуда рука достаёт от головы, м |
+| Arm Length | 1.0 | множитель вытягивания |
+| Slide Factor | 0.03 | насколько скользят упёртые руки |
+| Gravity | 9.81 | ниже = более плавуче |
+| Body Friction | 0.6 | как быстро тормозишь на земле |
+| Turn Mode | SNAP | SNAP / SMOOTH / NONE |
+
+Цвет меха: **MonkeAvatar** → Fur Color. Рэгдолл: `player/loose_body.tres` (friction 0.2,
+bounce 0.15, масса частей 1.3 / 0.3 / 0.25 кг).
 
 ## Credits
 
-Monke model + locomotion from **Banana Quest** by Ambrose.
+- Модель монки и локомоушен — **Banana Quest** by Ambrose.
+- Локомоушен — GDScript-порт [GorillaLocomotion](https://github.com/Another-Axiom/GorillaLocomotion)
+  от **Another Axiom** (MIT, см. [LICENSE](LICENSE)). Проект не связан с Another Axiom и Gorilla Tag.
+- Вайбкод-добавления — Матвей + Hermes (Юсикс).
 
-The locomotion is a GDScript port of [GorillaLocomotion](https://github.com/Another-Axiom/GorillaLocomotion)
-by **Another Axiom** (MIT licence, included in [LICENSE](LICENSE)). This project is not affiliated with
-Another Axiom or Gorilla Tag.
+## Лицензия
 
-## Licence
-
-- **Code:** MIT, see [LICENSE](LICENSE).
-- **Monke model and textures:** [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), see
-  [LICENSE-MODEL.md](assets/models/LICENSE-MODEL.md). You can use and change them, also in games you sell,
-  as long as you credit: **"Monke model by Ambrose, Banana Quest"** and say if you changed them.
+- **Код:** MIT, см. [LICENSE](LICENSE).
+- **Модель и текстуры монки:** [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), см.
+  [LICENSE-MODEL.md](assets/models/LICENSE-MODEL.md). Можно использовать и менять, даже в
+  продаваемых играх, с атрибуцией **"Monke model by Ambrose, Banana Quest"** и пометкой об изменениях.
