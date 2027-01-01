@@ -23,8 +23,19 @@ const BODY_RADIUS := 0.45
 const SIDE_X := 0.28
 const EYE_H := 0.606
 const GRAV := 13.0
-const JUMP_V := 5.2
 const LEAP_UP := 0.55   # net commands both hands higher than this → leap
+# инерция: ни руки, ни поворот, ни тяга тела не меняют скорость мгновенно
+const TURN_SPEED := 4.5
+const YAW_ACCEL := 12.0      # рад/с² — голова доворачивается, а не щёлкает
+const HAND_ACCEL := 26.0     # м/с² — рука разгоняется и тормозит постепенно
+const HAND_BRAKE := 0.25     # м — с какого расстояния рука начинает тормозить у цели
+const BODY_ACCEL_LERP := 10.0  # 1/с — тяга тела догоняет желаемую, а не прыгает
+const LEAP_HOLD := 0.22      # с — обе руки вверху должны продержаться, чтобы «зарядить» прыжок
+const LEAP_ACCEL := 45.0     # м/с² — взлёт набирает вертикальную скорость, а не телепортирует
+const LEAP_TIME := 0.16
+const SPIN_ACCEL := 40.0     # рад/с² — вращение в воздухе тоже раскручивается
+const BOUNCE_TIME := 0.08    # с — отскок от пола набирает скорость, а не щёлкает
+const WALL_DAMP := 14.0      # 1/с — скорость гасится о стену/ящик плавно
 const BODY_C := Vector3(0, 0.35, 0)
 const HIT_SPEED := 2.2
 
@@ -41,6 +52,14 @@ var hands: Array = [Vector3.ZERO, Vector3.ZERO]
 var prev_hands: Array = [Vector3.ZERO, Vector3.ZERO]
 var hand_vel: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
 var attached: Array = [false, false]
+var hand_v: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]  # скорость руки (инерция)
+var yaw_vel := 0.0
+var _body_acc := Vector3.ZERO
+var _leap_charge := 0.0
+var _launch_t := 0.0
+var _bounce_t := 0.0
+var _bounce_acc := 0.0
+var air_spin_target := 0.0
 var obstacles: Array = []  # [Vector2(x, z), radius]
 
 var scared_t := 0.0
@@ -94,6 +113,14 @@ func reset(p: Vector3) -> void:
 	airborne = false
 	air_spin = 0.0
 	air_spin_speed = 0.0
+	air_spin_target = 0.0
+	yaw_vel = 0.0
+	_body_acc = Vector3.ZERO
+	_leap_charge = 0.0
+	_launch_t = 0.0
+	_bounce_t = 0.0
+	hand_v[0] = Vector3.ZERO
+	hand_v[1] = Vector3.ZERO
 	scared_t = 0.0
 	rotation = Vector3(0.0, yaw, 0.0)
 	hands[0] = global_transform * Vector3(SIDE_X, 0.02, 0.45)
@@ -178,7 +205,9 @@ func _physics_process(dt: float) -> void:
 
 	# --- the perceptron decides everything: hands (4 outputs) + turn (5th) ---
 	_brain_out = net.forward(sense(_nearest_bot(), _get_player()))
-	yaw += clampf(float(_brain_out[4]), -1.0, 1.0) * 4.5 * dt
+	# угловая скорость с инерцией: разгоняется/гаснет с YAW_ACCEL
+	yaw_vel = move_toward(yaw_vel, clampf(float(_brain_out[4]), -1.0, 1.0) * TURN_SPEED, YAW_ACCEL * dt)
+	yaw += yaw_vel * dt
 	rotation = Vector3(0.0, yaw, 0.0)
 	var goals: Array[Vector3] = []
 	for i in 2:
@@ -187,29 +216,47 @@ func _physics_process(dt: float) -> void:
 		var side := SIDE_X if i == 0 else -SIDE_X
 		goals.append(global_transform * Vector3(side, up + position.y, fwd))
 
-	# both hands thrown high at once = a leap (decided by the net, not by us)
-	if grounded and not airborne and goals[0].y > position.y + LEAP_UP and goals[1].y > position.y + LEAP_UP:
-		vel.y = JUMP_V
-		grounded = false
-		airborne = true
-		air_spin = 0.0
-		air_spin_speed = randf_range(-6.0, 6.0)
-		attached[0] = false
-		attached[1] = false
+	# both hands thrown high at once = a leap (decided by the net, not by us).
+	# Сеть должна подержать руки вверху LEAP_HOLD — замах; затем подъём набирается
+	# с ускорением LEAP_ACCEL, а не мгновенным скачком скорости.
+	var windup: bool = goals[0].y > position.y + LEAP_UP and goals[1].y > position.y + LEAP_UP
+	if grounded and not airborne:
+		if windup:
+			_leap_charge += dt
+			if _leap_charge >= LEAP_HOLD:
+				_leap_charge = 0.0
+				_launch_t = LEAP_TIME
+				grounded = false
+				airborne = true
+				air_spin = 0.0
+				air_spin_target = randf_range(-6.0, 6.0)
+				attached[0] = false
+				attached[1] = false
+				hand_v[0] = Vector3.ZERO
+				hand_v[1] = Vector3.ZERO
+		else:
+			_leap_charge = maxf(0.0, _leap_charge - dt * 2.0)
 
 	for i in 2:
 		if attached[i]:
 			if goals[i].y > 0.30 + position.y:
 				attached[i] = false
-		else:
-			var delta: Vector3 = goals[i] - hands[i]
-			var l := delta.length()
-			if l > 0.001:
-				hands[i] += delta / l * minf(l, HAND_SPEED * dt)
-			hands[i].y = maxf(hands[i].y, 0.0)
-			if position.y <= 0.01 and hands[i].y <= GROUND_Y and goals[i].y <= 0.12:
-				hands[i].y = 0.0
-				attached[i] = true
+				hand_v[i] = Vector3.ZERO
+			continue
+		var delta: Vector3 = goals[i] - hands[i]
+		var l := delta.length()
+		# рука тянет к цели как скорость, а не позиция: разгон/торможение с HAND_ACCEL,
+		# у цели плавно сбрасывает скорость (HAND_BRAKE) — резких рывков нет
+		var want := Vector3.ZERO
+		if l > 0.001:
+			want = delta / l * HAND_SPEED * clampf(l / HAND_BRAKE, 0.0, 1.0)
+		hand_v[i] = hand_v[i].move_toward(want, HAND_ACCEL * dt)
+		hands[i] += hand_v[i] * dt
+		hands[i].y = maxf(hands[i].y, 0.0)
+		if position.y <= 0.01 and hands[i].y <= GROUND_Y and goals[i].y <= 0.12:
+			hands[i].y = 0.0
+			attached[i] = true
+			hand_v[i] = Vector3.ZERO
 
 	# --- body pulled toward the planted hands (that is the walking) ---
 	var accel := Vector3.ZERO
@@ -219,37 +266,58 @@ func _physics_process(dt: float) -> void:
 			var dd := d.length()
 			if dd > REST_DIST:
 				accel += d / dd * PULL_ACCEL * clampf((dd - REST_DIST) / 0.5, 0.0, 1.0)
-	vel.x += accel.x * dt
-	vel.z += accel.z * dt
+	# тяга тела тоже инерционна: желаемое ускорение не подаётся мгновенно
+	_body_acc = _body_acc.lerp(accel, clampf(BODY_ACCEL_LERP * dt, 0.0, 1.0))
+	vel.x += _body_acc.x * dt
+	vel.z += _body_acc.z * dt
 	vel *= exp(-FRICTION * dt)
 
 	# --- gravity, leap flight, knockbacks ---
 	if not grounded:
+		if _launch_t > 0.0:
+			_launch_t -= dt
+			vel.y += LEAP_ACCEL * dt
+		if _bounce_t > 0.0:
+			_bounce_t -= dt
+			vel.y += _bounce_acc * dt
 		vel.y -= GRAV * dt
+		air_spin_speed = move_toward(air_spin_speed, air_spin_target, SPIN_ACCEL * dt)
 		air_spin += air_spin_speed * dt
 	position.x += vel.x * dt
 	position.z += vel.z * dt
 	position.y += vel.y * dt
 	if position.y <= 0.0:
 		position.y = 0.0
-		if vel.y < -3.0:
-			vel.y = -vel.y * 0.25
+		if vel.y < -3.0 and _bounce_t <= 0.0:
+			# отскок: падение не обрезается — за BOUNCE_TIME скорость гасится
+			# и уходит вверх с ускорением ~ BOUNCE_ACCEL (никакого скачка в кадре)
+			_bounce_acc = -vel.y * 1.5 / BOUNCE_TIME
+			_bounce_t = BOUNCE_TIME
 			attached[0] = false
 			attached[1] = false
+			air_spin_target = 0.0
+		elif _bounce_t > 0.0:
+			pass  # отскок ещё разгоняется
 		else:
 			vel.y = 0.0
 			grounded = true
 			airborne = false
 			air_spin = 0.0
 			air_spin_speed = 0.0
+			air_spin_target = 0.0
+			_launch_t = 0.0
+			_bounce_t = 0.0
 	else:
 		grounded = false
 
 	var sp := Vector2(vel.x, vel.z).length()
-	if sp > SPEED * 1.6:
-		vel.x *= SPEED * 1.6 / sp
-		vel.z *= SPEED * 1.6 / sp
-	_collide()
+	var cap := SPEED * 1.6
+	if sp > cap:
+		# мягко гасим превышение скорости, а не обрезаем рывком
+		var damp := clampf((sp - cap) / sp * 6.0 * dt, 0.0, 1.0)
+		vel.x *= 1.0 - damp
+		vel.z *= 1.0 - damp
+	_collide(dt)
 
 	# --- hand velocities → punches on other bots ---
 	for i in 2:
@@ -277,7 +345,7 @@ func _physics_process(dt: float) -> void:
 
 ## Наказания за телесную дичь и залипание:
 ##  • повторение одного и того же действия подряд
-##  • неестественные ускорения тела
+##  • рывки скорости (теперь в основном гасятся инерцией)
 ##  • растянутые/вывернутые руки (изгибы, которые IK вынужден дотягивать)
 func _penalties(dt: float) -> void:
 	if net == null:
@@ -294,9 +362,10 @@ func _penalties(dt: float) -> void:
 		net.reinforce(-0.03)
 		_sig_same = 0
 		_pen_t = 0.25
-	# 2) неестественное ускорение (рывок скорости)
+	# 2) рывок скорости. С инерцией тело само не рвёт больше ~80 м/с², так что
+	# порог ловит только внешние пинки (удар уже штрафуется в be_hit отдельно)
 	var acc := (vel - _prev_vel).length() / maxf(dt, 0.001)
-	if acc > 55.0 and _pen_t <= 0.0:
+	if acc > 90.0 and _pen_t <= 0.0:
 		net.reinforce(-0.02)
 		_pen_t = 0.25
 	# 3) растянутые руки = неестественный изгиб
@@ -338,7 +407,8 @@ func be_hit(impulse: Vector3, _from) -> void:
 	grounded = false
 	airborne = true
 	air_spin = 0.0
-	air_spin_speed = randf_range(-8.0, 8.0)
+	air_spin_target = randf_range(-8.0, 8.0)
+	air_spin_speed = 0.0   # раскрутится с инерцией
 	scared_t = 3.0
 	attached[0] = false
 	attached[1] = false
@@ -346,7 +416,10 @@ func be_hit(impulse: Vector3, _from) -> void:
 		net.reinforce(-0.08)  # наказание: получил по башке
 
 
-func _collide() -> void:
+func _collide(dt: float) -> void:
+	# столкновения тоже с инерцией: нормальную скорость стена гасит за несколько
+	# кадров (WALL_DAMP), а не обнуляет в один кадр
+	var k := clampf(WALL_DAMP * dt, 0.0, 1.0)
 	var rr := Vector2(position.x, position.z).length()
 	if rr > ARENA_HALF:
 		var nn := Vector2(position.x, position.z) / rr
@@ -354,8 +427,8 @@ func _collide() -> void:
 		position.z = nn.y * ARENA_HALF
 		var vn0 := vel.x * nn.x + vel.z * nn.y
 		if vn0 > 0.0:
-			vel.x -= nn.x * vn0
-			vel.z -= nn.y * vn0
+			vel.x -= nn.x * vn0 * k
+			vel.z -= nn.y * vn0 * k
 	for o in obstacles:
 		var c: Vector2 = o[0]
 		var r: float = o[1]
@@ -370,8 +443,8 @@ func _collide() -> void:
 			position.z = c.y + n.y * (r + BODY_RADIUS)
 			var vn := vel.x * n.x + vel.z * n.y
 			if vn < 0.0:
-				vel.x -= n.x * vn
-				vel.z -= n.y * vn
+				vel.x -= n.x * vn * k
+				vel.z -= n.y * vn * k
 
 
 func _pose() -> void:
@@ -410,6 +483,9 @@ func try_grab(hand: int, at: Vector3, _aim: Basis) -> bool:
 	_held[hand] = true
 	_off[hand] = global_position - at
 	vel = Vector3.ZERO
+	_body_acc = Vector3.ZERO
+	hand_v[0] = Vector3.ZERO
+	hand_v[1] = Vector3.ZERO
 	return true
 
 
