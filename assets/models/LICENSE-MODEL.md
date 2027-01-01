@@ -8,6 +8,9 @@ Attribution:
 
 > Monke model by Ambrose, Banana Quest
 
+The gorilla model and rig are based on Gorilla_IK_Rig by NachoEngine:
+https://github.com/NachoEngine/gorilla_ik_rig
+
 If you change the model or textures, say that you did.
 
 The code in this project is licensed separately (MIT, see `LICENSE` in the project root).

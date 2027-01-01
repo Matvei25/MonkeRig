@@ -140,6 +140,8 @@ bounce 0.15, масса частей 1.3 / 0.3 / 0.25 кг).
 ## Credits
 
 - Модель монки и локомоушен — **Banana Quest** by Ambrose.
+- Модель гориллы и риг сделаны на основе [Gorilla_IK_Rig](https://github.com/NachoEngine/gorilla_ik_rig)
+  от **NachoEngine** (Gorilla Tag Player Model + текстуры, блендер-риг для анимаций).
 - Локомоушен — GDScript-порт [GorillaLocomotion](https://github.com/Another-Axiom/GorillaLocomotion)
   от **Another Axiom** (MIT, см. [LICENSE](LICENSE)). Проект не связан с Another Axiom и Gorilla Tag.
 - Вайбкод-добавления — Матвей + Hermes (Юсикс).
