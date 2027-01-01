@@ -48,6 +48,11 @@ var airborne := false
 var air_spin := 0.0
 var air_spin_speed := 0.0
 var _hit_cd := 0.0
+var _prev_vel := Vector3.ZERO
+var _pen_t := 0.0
+var _act_hist: Array = []      # подписи последних действий (для штрафа за повторение)
+var _last_sig := -999.0
+var _sig_same := 0
 var _last_pet := -99.0
 var _brain_out: Array = [0.0, 0.0, 0.0, 0.0]
 
@@ -266,7 +271,43 @@ func _physics_process(dt: float) -> void:
 				break
 
 	_slap_check()
+	_penalties(dt)
 	_pose()
+
+
+## Наказания за телесную дичь и залипание:
+##  • повторение одного и того же действия подряд
+##  • неестественные ускорения тела
+##  • растянутые/вывернутые руки (изгибы, которые IK вынужден дотягивать)
+func _penalties(dt: float) -> void:
+	if net == null:
+		return
+	_pen_t -= dt
+	# 1) повторение: одна и та же подпись выхода слишком долго
+	var sig := roundf(float(_brain_out[0]) * 4.0) * 100000.0 + roundf(float(_brain_out[1]) * 4.0) * 1000.0 + roundf(float(_brain_out[2]) * 4.0) * 10.0 + roundf(float(_brain_out[3]) * 4.0)
+	if absf(sig - _last_sig) < 0.5:
+		_sig_same += 1
+	else:
+		_sig_same = 0
+		_last_sig = sig
+	if _sig_same > 45 and _pen_t <= 0.0:   # ~0.6 с одно и то же
+		net.reinforce(-0.03)
+		_sig_same = 0
+		_pen_t = 0.25
+	# 2) неестественное ускорение (рывок скорости)
+	var acc := (vel - _prev_vel).length() / maxf(dt, 0.001)
+	if acc > 55.0 and _pen_t <= 0.0:
+		net.reinforce(-0.02)
+		_pen_t = 0.25
+	# 3) растянутые руки = неестественный изгиб
+	var body := position + BODY_C + Vector3(0, position.y, 0)
+	var worst := 0.0
+	for i in 2:
+		worst = maxf(worst, hands[i].distance_to(body))
+	if worst > 0.9 and _pen_t <= 0.0:
+		net.reinforce(-0.025)
+		_pen_t = 0.25
+	_prev_vel = vel
 
 
 func _slap_check() -> void:
