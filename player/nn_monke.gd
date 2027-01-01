@@ -1,52 +1,46 @@
 extends Node3D
-## A monke that walks on its hands, driven by the evolved MLP from the gorilla-nn project.
-## Only the brain is reused (net weights + the hand-walking physics); the body is our MonkeAvatar
-## whose IK arms follow the simulated hands. This is the only bot in the game: moods, slaps and
-## grabbing live here too — bots.gd just spawns a swarm of them.
-
-enum Mode { WANDER, FOLLOW, FLEE, DANCE, SPIN, HOP }
+## Monke bot with a perceptron brain (assets/nn/bot_brain.json, 16 → 4, tanh).
+## The net sees the world (nearest bot, player, own velocity, ground, fear, rhythm)
+## and outputs four numbers: move x, move z, jump, attack.
+## Body is free: gravity, running, jumping, punching; washed by physics when hit or thrown.
+## The avatar's IK just follows the animated hands. Grabbable by the player.
 
 const NET_SCRIPT := preload("res://player/nn_net.gd")
-const WEIGHTS := "res://assets/nn/walk_net.json"
+const BRAIN := "res://assets/nn/bot_brain.json"
 
+const RUN_SPEED := 4.2
+const ACCEL := 28.0
+const GRAV := 14.0
+const JUMP_V := 5.4
 const ARENA_HALF := 9.0
-const SPEED := 4.5
-const CATCH_RADIUS := 0.95
-const HAND_SPEED := 7.0
-const REST_DIST := 0.28
-const PULL_ACCEL := 28.0
-const FRICTION := 2.2
-const MAX_UP := 0.75
-const MAX_FWD := 0.6
-const GROUND_Y := 0.08
-const STEP_PERIOD := 1.0
 const BODY_RADIUS := 0.45
-const SIDE_X := 0.28
-const EYE_H := 0.606  # avatar.EYE.y * model scale
-const GRAV := 12.0
+const EYE_H := 0.606
 const BODY_C := Vector3(0, 0.35, 0)
+const REACH := 1.15
 
 @export var bot_name := "Нейро-монки"
 @export var fur_color := Color(0.55, 0.72, 1.0)
-@export var start_mode := -1  # -1 = random
+@export var aggression := 0.6  # >0.5 — этот лезет драться
 
 var net: RefCounted
 var avatar: MonkeAvatar
 var vel := Vector3.ZERO
 var yaw := 0.0
 var t := 0.0
-var hands: Array = [Vector3.ZERO, Vector3.ZERO]
-var attached: Array = [false, false]
-var target := Vector3.ZERO
+var grounded := true
+var jump_cd := 0.0
+var attack_cd := 0.0
+var attack_t := -1.0
+var attack_arm := 0
+var attack_foe: Node3D = null
+var attack_done := false
+var scared_t := 0.0
 var obstacles: Array = []  # [Vector2(x, z), radius]
+var run_phase := 0.0
+var _brain_out: Array = [0.0, 0.0, 0.0, 0.0]
 
-var mode: int = Mode.WANDER
-var slap_t := -99.0
-var hop_next := 0.0
-
-# knocked / thrown into the air
+# knocked / thrown into the air (player slap, bot punch, release from grip)
 var air_t := 0.0
-var air_y := 0.0
 var air_v := Vector3.ZERO
 var air_spin := 0.0
 
@@ -64,35 +58,26 @@ func _ready() -> void:
 	add_child(a)
 	avatar = a
 	avatar.set_name_tag(bot_name)
-	net = NET_SCRIPT.load_json(WEIGHTS)
+	net = NET_SCRIPT.load_json(BRAIN)
 	if net == null:
-		push_warning("NN monke: no weights at " + WEIGHTS)
-		net = NET_SCRIPT.new()
+		push_warning("bot: no brain at " + BRAIN)
+		net = NET_SCRIPT.new([16, 4])
 	obstacles = [
 		[Vector2(-2.2, -3.0), 0.8], [Vector2(-3.3, -3.6), 0.8], [Vector2(-4.4, -4.6), 1.6],
 		[Vector2(3.0, -5.0), 0.5], [Vector2(5.4, -5.0), 0.5], [Vector2(-5.0, 2.0), 0.5],
 		[Vector2(0.0, 3.4), 1.3], [Vector2(-1.9, -1.2), 1.1]]
-	if start_mode >= 0:
-		mode = start_mode
-	else:
-		mode = randi() % Mode.size()
-	hop_next = randf_range(1.5, 4.0)
 	reset(global_position)
 
 
 func reset(p: Vector3) -> void:
 	position = Vector3(p.x, 0.0, p.z)
-	yaw = 0.0
-	rotation = Vector3.ZERO
-	t = 0.0
 	vel = Vector3.ZERO
+	yaw = randf_range(-PI, PI)
+	t = randf_range(0.0, 5.0)
+	grounded = true
 	air_t = 0.0
-	air_y = 0.0
-	hands[0] = global_transform * Vector3(SIDE_X, 0.02, 0.45)
-	hands[1] = global_transform * Vector3(-SIDE_X, 0.02, 0.45)
-	attached[0] = true
-	attached[1] = true
-	_new_target()
+	scared_t = 0.0
+	attack_t = -1.0
 	_pose()
 
 
@@ -102,41 +87,47 @@ func _get_player():
 	return _player
 
 
-func _new_target() -> void:
-	for attempt in 24:
-		var p := Vector3(randf_range(-ARENA_HALF, ARENA_HALF), 0.0, randf_range(-ARENA_HALF, ARENA_HALF))
-		if Vector2(p.x - position.x, p.z - position.z).length() < 3.0:
+func _nearest_bot() -> Node3D:
+	var best: Node3D = null
+	var best_d := 13.0
+	for b in get_tree().get_nodes_in_group("bot"):
+		if b == self:
 			continue
-		var ok := true
-		for o in obstacles:
-			if Vector2(p.x - o[0].x, p.z - o[0].y).length() < o[1] + 0.8:
-				ok = false
-				break
-		if ok:
-			target = p
-			return
-	target = Vector3(-position.x, 0.0, -position.z)
+		var d: float = b.global_position.distance_to(global_position)
+		if d < best_d:
+			best_d = d
+			best = b
+	return best
 
 
-## 17 inputs, everything in body space, "forward" = where it looks (same layout the net was evolved on).
-func sense(flat: Vector3, dist: float) -> Array:
-	var inv := global_transform.basis.inverse()
-	var d := inv * flat
-	if d.length() > 0.001:
-		d = d.normalized()
-	var v := inv * vel
-	var ang := atan2(d.z, d.x)
-	var l: Vector3 = to_local(hands[0])
-	var r: Vector3 = to_local(hands[1])
+func _sense(pl, foe) -> Array:
+	var dp := Vector3.ZERO
+	var dpd := 1.0
+	if pl != null:
+		dp = pl.global_position - global_position
+		dp.y = 0.0
+		dpd = dp.length()
+		if dpd > 0.001:
+			dp /= dpd
+	var db := Vector3.ZERO
+	var dbd := 1.0
+	if foe != null:
+		db = foe.global_position - global_position
+		db.y = 0.0
+		dbd = db.length()
+		if dbd > 0.001:
+			db /= dbd
 	return [
-		d.x, d.z,
-		clampf(dist, 0.0, 20.0) / 20.0,
-		v.x / SPEED, v.z / SPEED,
-		cos(2.0 * ang), sin(2.0 * ang),
-		l.z, l.y, 1.0 if attached[0] else 0.0,
-		r.z, r.y, 1.0 if attached[1] else 0.0,
-		position.x / ARENA_HALF, position.z / ARENA_HALF,
-		sin(TAU * t / STEP_PERIOD), cos(TAU * t / STEP_PERIOD),
+		db.x, db.z, clampf(dbd, 0.0, 15.0) / 10.0,
+		dp.x, dp.z, clampf(dpd, 0.0, 15.0) / 10.0,
+		vel.x / RUN_SPEED, vel.z / RUN_SPEED,
+		1.0 if grounded else 0.0,
+		aggression,
+		1.0 if scared_t > 0.0 else 0.0,
+		sin(t * 2.6), cos(t * 2.6),
+		position.y / 1.5,
+		1.0 if (foe != null and dbd < REACH + 0.3 and aggression > 0.5) else 0.0,
+		sin(t * 6.0),
 	]
 
 
@@ -144,123 +135,123 @@ func _physics_process(dt: float) -> void:
 	if dt <= 0.0:
 		return
 	t += dt
+	if scared_t > 0.0:
+		scared_t -= dt
+	jump_cd -= dt
+	attack_cd -= dt
+
 	if _held[0] or _held[1]:
-		_pose_flail(dt)
+		_pose_flail()
 		return
 	if air_t > 0.0:
 		_tumble(dt)
 		return
+
 	var pl = _get_player()
-	var to_p := Vector3.ZERO
-	var dist_p := 999.0
-	if pl != null:
-		to_p = pl.global_position - global_position
-		to_p.y = 0.0
-		dist_p = to_p.length()
-	if t - slap_t < 5.0:
-		mode = Mode.FLEE
+	var foe := _nearest_bot()
+	_brain_out = net.forward(_sense(pl, foe))
+	var mv := Vector2(float(_brain_out[0]), float(_brain_out[1]))
+	var jump := float(_brain_out[2])
+	var atk := float(_brain_out[3])
 
-	match mode:
-		Mode.WANDER:
-			if dist_p < 0.9 and randf() < dt * 0.25:
-				target = position + to_p.normalized() * -3.0
-		Mode.FOLLOW:
-			if pl != null:
-				if dist_p > 3.2:
-					target = Vector3(pl.global_position.x, 0.0, pl.global_position.z)
-				elif dist_p < 2.4:
-					var d := to_p / maxf(dist_p, 0.01)
-					target = position + Vector3(d.x, 0.0, d.z) * 3.0
-		Mode.FLEE:
-			if pl != null and dist_p < 2.8:
-				var d := to_p / maxf(dist_p, 0.01)
-				target = position + Vector3(d.x, 0.0, d.z) * 5.0
-			elif t - slap_t > 5.0 and randf() < dt * 0.25:
-				mode = Mode.WANDER
-				_new_target()
-		Mode.DANCE:
-			_dance(dt)
-			return
-		Mode.SPIN:
-			yaw += dt * 5.0
-			rotation.y = yaw
-		Mode.HOP:
-			if pl != null and dist_p < 5.0:
-				target = Vector3(pl.global_position.x, 0.0, pl.global_position.z)
-			if t > hop_next:
-				air_t = 0.55
-				air_v = Vector3(vel.x, 4.2, vel.z)
-				air_y = 0.01
-				hop_next = t + randf_range(1.0, 2.5)
-			if randf() < dt * 0.08:
-				mode = Mode.WANDER
+	# --- move: the perceptron's (x, z) is a desired direction ---
+	var mag := mv.length()
+	var want := Vector3.ZERO
+	if mag > 0.12:
+		want = Vector3(mv.x / mag, 0.0, mv.y / mag) * RUN_SPEED * clampf(mag * 1.4, 0.0, 1.0)
+	var accel := (Vector3(want.x - vel.x, 0.0, want.z - vel.z) / maxf(dt, 0.001)).limit_length(ACCEL)
+	var control := 1.0 if grounded else 0.3
+	vel.x += accel.x * dt * control
+	vel.z += accel.z * dt * control
 
-	_step(dt)
+	# --- jump ---
+	if grounded and jump > 0.72 and jump_cd <= 0.0:
+		vel.y = JUMP_V
+		grounded = false
+		jump_cd = 0.6
+
+	# --- gravity ---
+	if not grounded:
+		vel.y -= GRAV * dt
+	position += vel * dt
+	if position.y <= 0.0:
+		if not grounded and vel.y < -2.0:
+			air_spin = 0.0
+		position.y = 0.0
+		vel.y = 0.0
+		grounded = true
+	_collide()
+
+	# --- facing ---
+	var face := want if grounded and mag > 0.15 else Vector3.ZERO
+	if attack_t >= 0.0 and attack_foe != null and is_instance_valid(attack_foe):
+		face = attack_foe.global_position - global_position
+	if face.length() > 0.05:
+		yaw = lerp_angle(yaw, atan2(face.x, face.z), clampf(dt * 8.0, 0.0, 1.0))
+	rotation = Vector3(0.0, yaw, 0.0)
+
+	# --- attack (punch) ---
+	if attack_t >= 0.0:
+		attack_t -= dt
+		if not attack_done and attack_t < 0.22:
+			attack_done = true
+			_punch_hit(attack_foe)
+		if attack_t < 0.0:
+			attack_t = -1.0
+			attack_foe = null
+	elif atk > 0.66 and attack_cd <= 0.0 and scared_t <= 0.0 and foe != null:
+		if global_position.distance_to(foe.global_position) < REACH + 0.35:
+			attack_t = 0.38
+			attack_cd = 0.85
+			attack_done = false
+			attack_arm = randi() % 2
+			attack_foe = foe
+		else:
+			attack_cd = 0.25
+
+	# --- run cycle speed ---
+	var hs := Vector2(vel.x, vel.z).length()
+	run_phase += dt * (4.5 + hs * 2.2) * (1.0 if grounded else 0.3)
+
 	_slap_check()
 	_pose()
 
 
-## The NN hand-walking step (same physics as the original port, plus a few moods on top).
-func _step(dt: float) -> void:
-	var to := target - global_position
-	to.y = 0.0
-	var flat := Vector3(to.x, 0.0, to.z)
-	var dist := flat.length()
-	if dist > 0.001 and mode != Mode.SPIN:
-		yaw = lerp_angle(yaw, atan2(flat.x, flat.z), clampf(dt * 5.0, 0.0, 1.0))
-	rotation = Vector3(0.0, yaw, 0.0)
+func _punch_hit(foe: Node3D) -> void:
+	if foe == null or not is_instance_valid(foe) or not foe.has_method("be_hit"):
+		return
+	var d: Vector3 = foe.global_position - global_position
+	d.y = 0.0
+	if d.length() > REACH + 0.25:
+		return
+	foe.be_hit(d.normalized() * 6.0 + Vector3.UP * 1.8, self)
 
-	var out: Array = net.forward(sense(flat, dist))
 
-	# hand commands: (forward, up) in body space
-	for i in 2:
-		var fwd := float(out[i * 2]) * MAX_FWD
-		var up := (float(out[i * 2 + 1]) * 0.5 + 0.5) * MAX_UP
-		var side := SIDE_X if i == 0 else -SIDE_X
-		var goal: Vector3 = global_transform * Vector3(side, up, fwd)
-		if attached[i]:
-			if goal.y > 0.30:
-				attached[i] = false
-		else:
-			var delta: Vector3 = goal - hands[i]
-			var l := delta.length()
-			if l > 0.001:
-				hands[i] += delta / l * minf(l, HAND_SPEED * dt)
-			hands[i].y = maxf(hands[i].y, 0.0)
-			if hands[i].y <= GROUND_Y and goal.y <= 0.12:
-				hands[i].y = 0.0
-				attached[i] = true
-
-	# body pulled toward the planted hands
-	var accel := Vector3.ZERO
-	for i in 2:
-		if attached[i]:
-			var d := Vector3(hands[i].x - position.x, 0.0, hands[i].z - position.z)
-			var dd := d.length()
-			if dd > REST_DIST:
-				accel += d / dd * PULL_ACCEL * clampf((dd - REST_DIST) / 0.5, 0.0, 1.0)
-	vel += accel * dt
-	vel *= exp(-FRICTION * dt)
-	var sp := Vector2(vel.x, vel.z).length()
-	if sp > SPEED:
-		vel.x *= SPEED / sp
-		vel.z *= SPEED / sp
-	position.x += vel.x * dt
-	position.z += vel.z * dt
-	position.y = 0.0
-	_collide()
-	if mode == Mode.WANDER and Vector3(target.x - position.x, 0.0, target.z - position.z).length() < CATCH_RADIUS:
-		_new_target()
+## Someone (a bot or the player) smacked us.
+func be_hit(impulse: Vector3, from: Node3D) -> void:
+	if _held[0] or _held[1]:
+		return
+	air_t = 0.55
+	air_v = impulse.limit_length(11.0)
+	air_spin = 0.0
+	scared_t = 3.5 if aggression < 0.7 else 0.5
+	vel = Vector3.ZERO
+	attack_t = -1.0
+	attack_foe = null
+	if from != null and is_instance_valid(from) and aggression > 0.5:
+		attack_cd = 0.35
 
 
 func _collide() -> void:
-	for axis in [0, 2]:
-		if position[axis] > ARENA_HALF:
-			position[axis] = ARENA_HALF
-			vel[axis] = 0.0
-		elif position[axis] < -ARENA_HALF:
-			position[axis] = -ARENA_HALF
-			vel[axis] = 0.0
+	var rr := Vector2(position.x, position.z).length()
+	if rr > ARENA_HALF:
+		var nn := Vector2(position.x, position.z) / rr
+		position.x = nn.x * ARENA_HALF
+		position.z = nn.y * ARENA_HALF
+		var vn0 := vel.x * nn.x + vel.z * nn.y
+		if vn0 > 0.0:
+			vel.x -= nn.x * vn0
+			vel.z -= nn.y * vn0
 	for o in obstacles:
 		var c: Vector2 = o[0]
 		var r: float = o[1]
@@ -279,26 +270,25 @@ func _collide() -> void:
 				vel.z -= n.y * vn
 
 
-## Knocked or thrown up into the air: fly, spin, bounce, then get up.
+## Knocked / thrown into the air: fly, spin, land.
 func _tumble(dt: float) -> void:
 	air_t -= dt
-	air_spin += dt * 9.0
+	air_spin += dt * 10.0
 	air_v.y -= GRAV * dt
-	position.x += air_v.x * dt
-	position.z += air_v.z * dt
-	air_y += air_v.y * dt
-	if air_y <= 0.0:
-		air_y = 0.0
-		if air_v.y < -1.5:
+	position += air_v * dt
+	if position.y <= 0.0:
+		position.y = 0.0
+		if air_v.y < -2.5:
 			air_v.y = -air_v.y * 0.35
 			air_v.x *= 0.6
 			air_v.z *= 0.6
 		else:
 			air_v = Vector3.ZERO
+			air_t = minf(air_t, 0.05)
 	_collide()
-	if air_t <= 0.0 and air_y <= 0.01:
+	if air_t <= 0.0 and position.y <= 0.01:
 		air_t = 0.0
-		air_y = 0.0
+		grounded = true
 		vel = Vector3(air_v.x, 0.0, air_v.z) * 0.5
 		_slap_check()
 	_pose()
@@ -310,52 +300,79 @@ func _slap_check() -> void:
 		return
 	for i in 2:
 		var hp: Vector3 = pl.loco.hand_pos[i]
-		if hp.distance_to(global_position + BODY_C) > 0.6:
+		if hp.distance_to(global_position + BODY_C) > 0.62:
 			continue
 		var hv: Vector3 = pl._hand_vel[i]
 		if hv.length() < 1.6:
 			continue
-		air_t = 0.6
-		air_v = (hv * 0.9 + Vector3.UP * 1.6).limit_length(9.0)
-		air_y = 0.02
-		air_spin = 0.0
-		slap_t = t
-		mode = Mode.FLEE
+		be_hit(hv * 0.9 + Vector3.UP * 1.6, pl)
 		return
 
 
-func _dance(dt: float) -> void:
-	vel = vel.lerp(Vector3.ZERO, clampf(dt * 4.0, 0.0, 1.0))
-	var pl = _get_player()
-	if pl != null:
-		var d: Vector3 = pl.global_position - global_position
-		d.y = 0.0
-		if d.length() > 0.05:
-			yaw = lerp_angle(yaw, atan2(d.x, d.z), clampf(dt * 5.0, 0.0, 1.0))
-	rotation = Vector3(0.0, yaw, 0.0)
-	if randf() < dt * 0.15:
-		mode = Mode.WANDER
-		_new_target()
-	_pose()
-
-
 func _pose() -> void:
-	var theta := yaw + PI  # the model faces -Z, the sim's forward is +Z
+	var theta := yaw + PI  # the model faces -Z, our forward is +Z
 	var b := Basis(Vector3.UP, theta)
-	if mode == Mode.DANCE:
-		b = Basis(Vector3.UP, theta) * Basis(Vector3.RIGHT, sin(t * 6.0) * 0.25)
-	elif air_t > 0.0:
+	var bob := 0.0
+	var h: Array[Transform3D] = []
+	var p := Vector3(position.x, EYE_H + position.y, position.z)
+
+	if air_t > 0.0:
 		b = Basis(Vector3.UP, theta) * Basis(Vector3.RIGHT, air_spin)
-	var head := Transform3D(b, Vector3(position.x, EYE_H + air_y, position.z))
-	var h: Array[Transform3D] = [Transform3D(b, hands[0]), Transform3D(b, hands[1])]
-	if mode == Mode.DANCE:
-		var w := sin(t * 7.0)
-		h = [Transform3D(b, Vector3(position.x, 0.55 + 0.25 * w, position.z) + b * Vector3(0.3, 0.0, 0.2)),
-			Transform3D(b, Vector3(position.x, 0.55 - 0.25 * w, position.z) + b * Vector3(-0.3, 0.0, 0.2))]
-	avatar.pose(head, h, [[0.6, 0.3, 0.2], [0.6, 0.3, 0.2]])
+		h = [Transform3D(b, position + Vector3(0.0, 0.75, 0.0) + b * Vector3(0.36, 0.0, 0.1)),
+			Transform3D(b, position + Vector3(0.0, 0.75, 0.0) + b * Vector3(-0.36, 0.0, 0.1))]
+		avatar.pose(Transform3D(b, p), h, [[0.8, 0.4, 0.3], [0.8, 0.4, 0.3]])
+		return
+
+	if attack_t >= 0.0:
+		# swing one arm at the foe
+		var k := 1.0 - clampf(attack_t / 0.38, 0.0, 1.0)  # 0..1
+		var swing := sin(k * PI)
+		var sx := 0.3 if attack_arm == 0 else -0.3
+		var reach := 0.45 + 0.45 * swing
+		h.append(Transform3D(b, position + Vector3(0.0, 0.5 + 0.1 * swing, 0.0) + b * Vector3(sx, 0.0, reach)))
+		h.append(Transform3D(b, position + Vector3(0.0, 0.32, 0.0) + b * Vector3(-sx, 0.0, 0.15)))
+		bob = 0.04 * swing
+		avatar.pose(Transform3D(b, p + Vector3(0, bob, 0)), h, [[0.6, 0.3, 0.2], [0.6, 0.3, 0.2]])
+		return
+
+	if not grounded:
+		# in the air: arms up and out
+		h = [Transform3D(b, position + Vector3(0.0, 0.95, 0.0) + b * Vector3(0.34, 0.0, 0.05)),
+			Transform3D(b, position + Vector3(0.0, 0.95, 0.0) + b * Vector3(-0.34, 0.0, 0.05))]
+		avatar.pose(Transform3D(b, p), h, [[0.5, 0.25, 0.2], [0.5, 0.25, 0.2]])
+		return
+
+	if scared_t > 0.0 and Vector2(vel.x, vel.z).length() < 1.0:
+		# cowering, hands over head
+		var w := sin(t * 16.0) * 0.05
+		h = [Transform3D(b, position + Vector3(0.0, 0.86 + w, 0.0) + b * Vector3(0.18, 0.0, 0.12)),
+			Transform3D(b, position + Vector3(0.0, 0.86 - w, 0.0) + b * Vector3(-0.18, 0.0, 0.12))]
+		bob = -0.05
+		avatar.pose(Transform3D(b, p + Vector3(0, bob, 0)), h, [[0.9, 0.5, 0.4], [0.9, 0.5, 0.4]])
+		return
+
+	var hs := Vector2(vel.x, vel.z).length()
+	if hs > 0.6:
+		# gorilla gallop: both hands pound the ground in alternation
+		var s := sin(run_phase)
+		var s2 := sin(run_phase + PI)
+		var lz := 0.35 + 0.30 * s
+		var rz := 0.35 + 0.30 * s2
+		var ly := 0.02 + 0.26 * maxf(0.0, s)
+		var ry := 0.02 + 0.26 * maxf(0.0, s2)
+		bob = 0.05 * absf(s)
+		b = Basis(Vector3.UP, theta) * Basis(Vector3.RIGHT, -0.25 + 0.2 * absf(s))  # leaning forward
+		h = [Transform3D(b, position + Vector3(0.0, ly, 0.0) + b * Vector3(0.26, 0.0, lz)),
+			Transform3D(b, position + Vector3(0.0, ry, 0.0) + b * Vector3(-0.26, 0.0, rz))]
+	else:
+		# standing idle, swaying
+		var sway := sin(t * 1.8) * 0.06
+		h = [Transform3D(b, position + Vector3(0.0, 0.05, 0.0) + b * Vector3(0.27, 0.0, 0.30 + sway)),
+			Transform3D(b, position + Vector3(0.0, 0.05, 0.0) + b * Vector3(-0.27, 0.0, 0.30 - sway))]
+	avatar.pose(Transform3D(b, p + Vector3(0, bob, 0)), h, [[0.2, 0.1, 0.15], [0.2, 0.1, 0.15]])
 
 
-func _pose_flail(_dt: float) -> void:
+func _pose_flail() -> void:
 	var theta := yaw + PI
 	var b := Basis(Vector3.UP, theta)
 	var p := global_position
@@ -379,15 +396,13 @@ func try_grab(hand: int, at: Vector3, _aim: Basis) -> bool:
 	_held[hand] = true
 	_off[hand] = global_position - at
 	vel = Vector3.ZERO
-	slap_t = t
-	mode = Mode.FLEE
 	return true
 
 
 func drag_grab(hand: int, target_pos: Vector3, dt: float) -> void:
 	var goal := target_pos + _off[hand]
 	var v := (goal - global_position) / maxf(dt, 0.001)
-	position = Vector3(goal.x, 0.0, goal.z)
+	position = Vector3(goal.x, maxf(goal.y, 0.0), goal.z)
 	global_position = goal
 	vel = Vector3(v.x, 0.0, v.z).limit_length(12.0)
 
@@ -400,7 +415,5 @@ func release_grab(hand: int) -> void:
 	if pl != null:
 		air_v = (pl._hand_vel[hand] * 1.15 + Vector3.UP * 0.8).limit_length(11.0)
 	air_t = 0.9
-	air_y = maxf(global_position.y - position.y, 0.01)
-	air_spin = 0.0
-	slap_t = t
-	mode = Mode.FLEE
+	scared_t = 3.5
+	vel = Vector3.ZERO

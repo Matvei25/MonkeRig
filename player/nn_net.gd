@@ -1,22 +1,32 @@
 extends RefCounted
 ## Маленькая MLP-сетка для нейроэволюции: веса живут одним плоским массивом,
 ## поэтому скрещивание = обмен кусками массива, мутация = шум в генах.
-## Топология 17 → 16 → 16 → 4, tanh на всех слоях.
-## Выход — 4 числа: (вперёд, вверх) цели для каждой кисти.
+## Топология по умолчанию 17 → 16 → 16 → 4 (ходок), но её можно задать свою из JSON
+## (sizes). tanh на всех слоях.
 
-const SIZES := [17, 16, 16, 4]
+var sizes: Array = [17, 16, 16, 4]
 
 var p := PackedFloat32Array()   # все веса + смещения подряд
 var off := []                   # [w_start, b_start, nin, nout] на слой
 
-func _init() -> void:
+func _init(sizes_in = null) -> void:
+	if sizes_in != null:
+		sizes = sizes_in
+	_layout()
+
+func _layout() -> void:
+	off = []
 	var n := 0
-	for i in SIZES.size() - 1:
-		var nin: int = SIZES[i]
-		var nout: int = SIZES[i + 1]
+	for i in sizes.size() - 1:
+		var nin: int = sizes[i]
+		var nout: int = sizes[i + 1]
 		off.append([n, n + nin * nout, nin, nout])
 		n += nin * nout + nout
+	var old := p
+	p = PackedFloat32Array()
 	p.resize(n)
+	for i in min(old.size(), n):
+		p[i] = old[i]
 
 func randomize_weights(rng: RandomNumberGenerator) -> void:
 	for o in off:
@@ -70,7 +80,7 @@ func save_json(path: String) -> void:
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		return
-	f.store_string(JSON.stringify({"sizes": SIZES, "p": Array(p)}))
+	f.store_string(JSON.stringify({"sizes": sizes, "p": Array(p)}))
 	f.close()
 
 static func load_json(path: String):
@@ -79,8 +89,12 @@ static func load_json(path: String):
 	var d = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if typeof(d) != TYPE_DICTIONARY or not d.has("p"):
 		return null
-	var n = load("res://player/nn_net.gd").new()
-	n.p.resize(d["p"].size())
-	for i in d["p"].size():
-		n.p[i] = float(d["p"][i])
-	return n
+	if d.has("sizes"):
+		var n = load("res://player/nn_net.gd").new(Array(d["sizes"]).map(func(v): return int(v)))
+		for i in min(d["p"].size(), n.p.size()):
+			n.p[i] = float(d["p"][i])
+		return n
+	var n2 = load("res://player/nn_net.gd").new()
+	for i in min(d["p"].size(), n2.p.size()):
+		n2.p[i] = float(d["p"][i])
+	return n2

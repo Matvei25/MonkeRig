@@ -19,8 +19,8 @@ const OBSTACLES := [
 	[Vector2(0.0, -11.0), 3.5], [Vector2(0.0, 3.4), 1.4], [Vector2(-1.9, -1.2), 1.2],
 ]
 
-# mostly calm wanderers/dancers, only a couple follow you
-const MODES := [0, 0, 3, 0, 5, 0, 0, 1, 3, 0, 4, 0]
+# >0.5 — драчливый, <0.5 — мирный
+const AGGRESSION := [0.75, 0.30, 0.85, 0.45, 0.90, 0.20, 0.65, 0.50, 0.80, 0.35, 0.70, 0.55]
 
 var _rng := RandomNumberGenerator.new()
 
@@ -32,7 +32,7 @@ func _ready() -> void:
 		var b = scr.new()
 		b.bot_name = NAMES[i % NAMES.size()]
 		b.fur_color = COLORS[(i * 3 + 1) % COLORS.size()]
-		b.start_mode = MODES[i % MODES.size()]
+		b.aggression = AGGRESSION[i % AGGRESSION.size()]
 		b.position = _spot()
 		add_child(b)
 
