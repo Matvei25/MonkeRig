@@ -1,43 +1,43 @@
 extends Node3D
-## Monke bot driven by its own perceptron (grown from gorilla-nn walk_net to
-## 20 → 32 → 32 → 5, tanh). No roles, no steering: the net sees the nearest brother,
-## the player, its velocity, hands and clock, and outputs the four hand targets
-## (fwd/up each) plus its own turn. Bodies are free little physics masses — walking,
-## leaping, brawling, herd habits all come out of that + reward/punishment.
+## Нейро-монка: физический рэгдолл с мозгом.
+## Тело — торс + две руки по два звена (RigidBody3D + суставы), всё сталкивается с
+## настоящим миром: пол, ящики, стены, другие монки. Никаких «прыжков» и «скоростей»
+## в коде нет. Мозг (перцептрон 20 → 32 → 32 → 5) только говорит, КУДА тянуть ладони
+## (4 выхода — цель левой/правой ладони: вперёд/вверх относительно торса) и куда
+## поворачиваться (5-й). Рука тянется к цели силой (PD-серво → apply_force в ладонь),
+## а дальше работает физика: цепь суставов тянет торс, пол и ящики толкают обратно.
+## Прижал ладони к полу сильнее себя — отжался и полетел, пока руки не выпрямились.
+## Зацепился ладонями впереди — подтянул тело. Всё из положения конечностей.
 
 const NET_SCRIPT := preload("res://player/nn_net.gd")
 const WEIGHTS := "res://assets/nn/walk_net.json"
-const BRAIN_SHAPE := [20, 32, 32, 5]  # 20 входов → 32 → 32 → 5 выходов (5-й — поворот)
+const BRAIN_SHAPE := [20, 32, 32, 5]
 
+# --- рэгдолл (размеры как у statue.gd) ---
+const TORSO_R := 0.16
+const TORSO_H := 0.62
+const TORSO_Y := 0.33
+const ARM_R := 0.06
+const GRAB_RADIUS := 0.34
+const MAX_DRAG_SPEED := 14.0
+
+# --- что мозг может попросить у рук ---
+const MAX_UP := 0.75          # м — на сколько выше/ниже пола цель ладони
+const MAX_FWD := 0.6
+const SIDE_X := 0.28
+const STEP_PERIOD := 1.0
 const ARENA_HALF := 9.0
 const SPEED := 4.5
-const HAND_SPEED := 7.0
-const REST_DIST := 0.28
-const PULL_ACCEL := 28.0
-const FRICTION := 2.2
-const MAX_UP := 0.75
-const MAX_FWD := 0.6
-const GROUND_Y := 0.08
-const STEP_PERIOD := 1.0
-const BODY_RADIUS := 0.45
-const SIDE_X := 0.28
-const EYE_H := 0.606
-const GRAV := 13.0
-# инерция: ни руки, ни поворот, ни тяга тела не меняют скорость мгновенно
-const TURN_SPEED := 4.5
-const YAW_ACCEL := 12.0      # рад/с² — голова доворачивается, а не щёлкает
-const HAND_ACCEL := 26.0     # м/с² — предел ускорения руки
-const HAND_KP := 100.0       # 1/с² — PD-контроллер руки: жёсткость (ω ≈ 10)
-const HAND_KD := 20.0        # 1/с — демпфирование, критическое = 2ω (без перелёта и болтанки)
-const OUT_SMOOTH := 12.0     # 1/с — сглаживание выходов сети, чтобы цели рук не дёргались
-const BODY_ACCEL_LERP := 10.0  # 1/с — тяга тела догоняет желаемую, а не прыгает
-const ARM_LEN := 0.9         # м — длина руки: дальше неё от пола рукой не оттолкнёшься
-const PUSH_ACCEL := 26.0     # м/с² — сила плеча, толкающего тело от опоры
-const PUSH_FULL := 0.35      # м — на сколько сеть «продавила» руку в пол для полной силы
-const SPIN_ACCEL := 40.0     # рад/с² — вращение в воздухе тоже раскручивается
-const BOUNCE_TIME := 0.08    # с — отскок от пола набирает скорость, а не щёлкает
-const WALL_DAMP := 14.0      # 1/с — скорость гасится о стену/ящик плавно
-const BODY_C := Vector3(0, 0.35, 0)
+const OUT_SMOOTH := 12.0      # 1/с — выходы сети не дёргаются каждый кадр
+
+# --- силы тела ---
+const HAND_FORCE := 26.0      # Н — с какой силой максимум рука тянется к цели
+const HAND_KP := 90.0         # Н/м — жёсткость серво руки
+const HAND_KD := 14.0         # Н/(м/с) — демпфер (без болтанки)
+const TURN_TORQUE := 0.5      # Н·м — поворот торса пятым выходом
+const BAL_KP := 4.0           # Н·м/рад — вестибулярка: торс сам выпрямляется
+const BAL_KD := 0.55          # Н·м/(рад/с)
+const BAL_MAX := 8.0          # Н·м — предел выпрямляющего момента
 const HIT_SPEED := 2.2
 
 @export var bot_name := "Нейро-монки"
@@ -45,40 +45,25 @@ const HIT_SPEED := 2.2
 
 var net: RefCounted
 var avatar: MonkeAvatar
-var vel := Vector3.ZERO
-var yaw := 0.0
 var t := 0.0
-var grounded := true
-var hands: Array = [Vector3.ZERO, Vector3.ZERO]
-var prev_hands: Array = [Vector3.ZERO, Vector3.ZERO]
-var hand_vel: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
-var attached: Array = [false, false]
-var hand_v: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]  # скорость руки (инерция)
-var yaw_vel := 0.0
-var _body_acc := Vector3.ZERO
-var _bounce_t := 0.0
-var _bounce_acc := 0.0
-var air_spin_target := 0.0
-var obstacles: Array = []  # [Vector2(x, z), radius]
-
 var scared_t := 0.0
-var airborne := false
-var air_spin := 0.0
-var air_spin_speed := 0.0
+var _out_s: Array = [0.0, 0.0, 0.0, 0.0, 0.0]
+var _brain_out: Array = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+var _bodies: Array[RigidBody3D] = []
+var _torso: RigidBody3D
+var _upper: Array[RigidBody3D] = []
+var _fore: Array[RigidBody3D] = []
+var _fore_h: Array[float] = [0.0, 0.0]
+var _held: Array = [null, null]  # тело в ладони игрока (per-hand)
+var _grab_local: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
+
 var _hit_cd := 0.0
-var _prev_vel := Vector3.ZERO
 var _pen_t := 0.0
-var _act_hist: Array = []      # подписи последних действий (для штрафа за повторение)
 var _last_sig := -999.0
 var _sig_same := 0
-var _last_pet := -99.0
-var _brain_out: Array = [0.0, 0.0, 0.0, 0.0]
-var _out_s: Array = [0.0, 0.0, 0.0, 0.0, 0.0]   # сглаженные выходы сети (ими и управляем)
-
-# grabbed by the player
-var _held: Array = [false, false]
-var _off: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO]
-var _player
+var _last_pet := -10.0
+var _player = null
 
 
 func _ready() -> void:
@@ -89,7 +74,6 @@ func _ready() -> void:
 	add_child(a)
 	avatar = a
 	avatar.set_name_tag(bot_name)
-	# большой мозг 17→32→32→4, выращенный из обученного walk_net, у каждого своя мутация
 	net = NET_SCRIPT.load_expanded(WEIGHTS, BRAIN_SHAPE)
 	var rng := RandomNumberGenerator.new()
 	rng.randomize()
@@ -97,43 +81,132 @@ func _ready() -> void:
 	net.mutate(rng, wild, rng.randf_range(0.2, 0.7))
 	if rng.randf() < 0.25:
 		net.mutate(rng, 0.9, 1.2)  # изредка совсем слетевший мозг
-	obstacles = [
-		[Vector2(-2.2, -3.0), 0.8], [Vector2(-3.3, -3.6), 0.8], [Vector2(-4.4, -4.6), 1.6],
-		[Vector2(3.0, -5.0), 0.5], [Vector2(5.4, -5.0), 0.5], [Vector2(-5.0, 2.0), 0.5],
-		[Vector2(0.0, 3.4), 1.3], [Vector2(-1.9, -1.2), 1.1]]
-	reset(global_position)
-
-
-func reset(p: Vector3) -> void:
-	position = Vector3(p.x, 0.0, p.z)
-	vel = Vector3.ZERO
-	yaw = randf_range(-PI, PI)
-	t = randf_range(0.0, 5.0)
-	grounded = true
-	airborne = false
-	air_spin = 0.0
-	air_spin_speed = 0.0
-	air_spin_target = 0.0
-	yaw_vel = 0.0
-	_body_acc = Vector3.ZERO
-	_bounce_t = 0.0
-	hand_v[0] = Vector3.ZERO
-	hand_v[1] = Vector3.ZERO
-	for k in 5:
-		_out_s[k] = 0.0
-	scared_t = 0.0
-	rotation = Vector3(0.0, yaw, 0.0)
-	hands[0] = global_transform * Vector3(SIDE_X, 0.02, 0.45)
-	hands[1] = global_transform * Vector3(-SIDE_X, 0.02, 0.45)
-	prev_hands[0] = hands[0]
-	prev_hands[1] = hands[1]
-	attached[0] = true
-	attached[1] = true
+	t = rng.randf_range(0.0, 5.0)
+	_build()
 	_pose()
 
 
+# ============================ рэгдолл ============================
+
+func _rest_off(sk: Skeleton3D, s: float, bone: String) -> Vector3:
+	return sk.get_bone_global_rest(sk.find_bone(bone)).origin * s
+
+
+func _make_body(shape: Shape3D, mass: float, pos: Vector3, bas: Basis, mat: PhysicsMaterial) -> RigidBody3D:
+	var b := RigidBody3D.new()
+	b.collision_layer = 1
+	b.collision_mask = 1
+	b.add_to_group("loose_body")
+	b.mass = mass
+	b.physics_material_override = mat
+	b.linear_damp = 0.15
+	b.angular_damp = 1.2
+	b.can_sleep = true
+	b.contact_monitor = true
+	b.max_contacts_reported = 4
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	b.add_child(cs)
+	add_child(b)
+	b.global_transform = Transform3D(bas, pos)
+	_bodies.append(b)
+	return b
+
+
+func _joint(a: RigidBody3D, b: RigidBody3D, pos: Vector3, swing_deg: float, twist_deg: float) -> void:
+	var j := ConeTwistJoint3D.new()
+	j.swing_span = deg_to_rad(swing_deg)
+	j.twist_span = deg_to_rad(twist_deg)
+	j.softness = 0.9
+	j.relaxation = 1.0
+	add_child(j)
+	j.global_position = pos
+	j.node_a = j.get_path_to(a)
+	j.node_b = j.get_path_to(b)
+
+
+func _ground_below(at: Vector3) -> float:
+	var q := PhysicsRayQueryParameters3D.create(at + Vector3.UP * 0.5, at + Vector3.DOWN * 3.0)
+	var hit := get_world_3d().direct_space_state.intersect_ray(q)
+	return hit["position"].y if not hit.is_empty() else 0.0
+
+
+## Поза гориллы: торс сидит на полу, руки согнуты, ладони стоят на полу впереди.
+func _build() -> void:
+	var sk := avatar.skeleton
+	var s: float = absf(avatar.model.scale.x)
+	var b := Basis(Vector3.UP, randf_range(-PI, PI))
+	var origin := global_position
+	var g := _ground_below(Vector3(origin.x, 0.4, origin.z))
+
+	var hand_mat := PhysicsMaterial.new()
+	hand_mat.friction = 1.0
+	hand_mat.bounce = 0.0
+	var body_mat := PhysicsMaterial.new()
+	body_mat.friction = 0.9
+	body_mat.bounce = 0.05
+
+	var torso_pos := Vector3(origin.x, g + TORSO_Y + 0.05, origin.z)
+	var cap := CapsuleShape3D.new()
+	cap.radius = TORSO_R
+	cap.height = TORSO_H
+	_torso = _make_body(cap, 1.3, torso_pos, b, body_mat)
+
+	for i in 2:
+		var side := "L" if i == 0 else "R"
+		var sx := -1.0 if i == 0 else 1.0
+		var up := _rest_off(sk, s, "UpperArm." + side)
+		var lo := _rest_off(sk, s, "LowerArm." + side)
+		var ha := _rest_off(sk, s, "Hand." + side)
+		var upper_len := up.distance_to(lo)
+		var fh := lo.distance_to(ha) + 0.16
+
+		var shoulder := torso_pos + b * Vector3(sx * 0.19, 0.20, 0.0)
+		var elbow_dir := (b * Vector3(sx * 0.08, -1.0, 0.05)).normalized()
+		var elbow := shoulder + elbow_dir * upper_len
+		var hand_dir := (b * Vector3(0.0, -0.28, 1.0)).normalized()
+		var tip := elbow + hand_dir * fh
+		if tip.y < g + 0.04:
+			# доворачиваем ладонь так, чтобы костяшки встали на пол
+			var dy := elbow.y - (g + 0.04)
+			var fw := sqrt(maxf(fh * fh - dy * dy, 1e-4))
+			hand_dir = (b * Vector3(0.0, -dy, fw)).normalized()
+			tip = elbow + hand_dir * fh
+
+		var uc := CapsuleShape3D.new()
+		uc.radius = ARM_R
+		uc.height = maxf(upper_len + ARM_R * 2.0, ARM_R * 2.02)
+		var up_body := _make_body(uc, 0.30, shoulder + elbow_dir * upper_len * 0.5, Basis(Quaternion(Vector3.UP, elbow_dir)), body_mat)
+
+		var fc := CapsuleShape3D.new()
+		fc.radius = ARM_R + 0.015
+		fc.height = maxf(fh, (ARM_R + 0.015) * 2.02)
+		var fore_body := _make_body(fc, 0.25, elbow + hand_dir * fh * 0.5, Basis(Quaternion(Vector3.DOWN, hand_dir)), hand_mat)
+		_fore_h[i] = fh
+
+		up_body.add_collision_exception_with(_torso)
+		fore_body.add_collision_exception_with(up_body)
+		fore_body.add_collision_exception_with(_torso)
+		_joint(_torso, up_body, shoulder, 55.0, 40.0)
+		_joint(up_body, fore_body, elbow, 80.0, 30.0)
+		_upper.append(up_body)
+		_fore.append(fore_body)
+
+
+## Ладонь — конец предплечья (капсула смотрит -Y в кисть).
+func _palm(i: int) -> Vector3:
+	var gt := _fore[i].global_transform
+	return gt.origin + (gt.basis * Vector3.DOWN).normalized() * (_fore_h[i] * 0.5)
+
+
+func get_center() -> Vector3:
+	return _torso.global_position
+
+
+# ============================ мозг и силы ============================
+
 func _get_player():
-	if _player == null or not is_instance_valid(_player):
+	if not is_instance_valid(_player):
 		_player = get_tree().get_first_node_in_group("player")
 	return _player
 
@@ -142,23 +215,35 @@ func _nearest_bot(max_d := 12.0) -> Node3D:
 	var best: Node3D = null
 	var best_d := max_d
 	for b in get_tree().get_nodes_in_group("bot"):
-		if b == self:
+		if b == self or not is_instance_valid(b):
 			continue
-		var d: float = b.global_position.distance_to(global_position)
+		var d: float = b.get_center().distance_to(_torso.global_position)
 		if d < best_d:
 			best_d = d
 			best = b
 	return best
 
 
-## 20 inputs, всё относительно тела: где ближайший собрат, где игрок, своя скорость,
-## руки, позиция на карте, часы.
+func _fwd_axes() -> Array:
+	var f: Vector3 = _torso.global_transform.basis.z
+	f.y = 0.0
+	if f.length_squared() < 1e-6:
+		f = Vector3.FORWARD
+	f = f.normalized()
+	return [f, Vector3.UP.cross(f)]
+
+
+## 20 входов относительно торса: где ближайший собрат и игрок, своя скорость,
+## где ладони (вперёд/высота), касаются ли они чего-нибудь, позиция на карте, часы.
 func sense(foe, pl) -> Array:
-	var inv := global_transform.basis.inverse()
+	var axes := _fwd_axes()
+	var f: Vector3 = axes[0]
+	var r: Vector3 = axes[1]
+	var c := _torso.global_position
 	var db := Vector3.ZERO
 	var dbd := 20.0
 	if foe != null:
-		db = foe.global_position - global_position
+		db = foe.get_center() - c
 		db.y = 0.0
 		dbd = db.length()
 		if dbd > 0.001:
@@ -166,27 +251,30 @@ func sense(foe, pl) -> Array:
 	var dp := Vector3.ZERO
 	var dpd := 20.0
 	if pl != null:
-		dp = pl.global_position - global_position
+		dp = pl.global_position - c
 		dp.y = 0.0
 		dpd = dp.length()
 		if dpd > 0.001:
 			dp /= dpd
-	var lb := inv * db
-	var lp := inv * dp
-	var v := inv * vel
-	var ang_b := atan2(lb.z, lb.x)
-	var ang_p := atan2(lp.z, lp.x)
-	var l: Vector3 = to_local(hands[0])
-	var r: Vector3 = to_local(hands[1])
+	var bx := r.dot(db)
+	var bz := f.dot(db)
+	var px := r.dot(dp)
+	var pz := f.dot(dp)
+	var ang_b := atan2(bz, bx)
+	var ang_p := atan2(pz, px)
+	var v: Vector3 = _torso.linear_velocity
+	var l: Vector3 = _palm(0) - c
+	var rr: Vector3 = _palm(1) - c
+	var floor_ref := c.y - TORSO_Y
 	return [
-		lb.x, lb.z, clampf(dbd, 0.0, 20.0) / 20.0,
-		lp.x, lp.z, clampf(dpd, 0.0, 20.0) / 20.0,
+		bx, bz, clampf(dbd, 0.0, 20.0) / 20.0,
+		px, pz, clampf(dpd, 0.0, 20.0) / 20.0,
 		cos(2.0 * ang_b), sin(2.0 * ang_b),
 		cos(2.0 * ang_p), sin(2.0 * ang_p),
-		v.x / SPEED, v.z / SPEED,
-		l.z, l.y, 1.0 if attached[0] else 0.0,
-		r.z, r.y, 1.0 if attached[1] else 0.0,
-		position.x / ARENA_HALF, position.z / ARENA_HALF,
+		r.dot(v) / SPEED, f.dot(v) / SPEED,
+		f.dot(l), _palm(0).y - floor_ref, 1.0 if _fore[0].get_contact_count() > 0 else 0.0,
+		f.dot(rr), _palm(1).y - floor_ref, 1.0 if _fore[1].get_contact_count() > 0 else 0.0,
+		c.x / ARENA_HALF, c.z / ARENA_HALF,
 		sin(TAU * t / STEP_PERIOD),
 	]
 
@@ -195,314 +283,190 @@ func _physics_process(dt: float) -> void:
 	if dt <= 0.0:
 		return
 	t += dt
+	_hit_cd -= dt
 	if scared_t > 0.0:
 		scared_t -= dt
-	_hit_cd -= dt
 
-	if _held[0] or _held[1]:
-		_pose_flail()
+	if _held[0] != null or _held[1] != null:
+		_pose()
 		return
 
-	# --- the perceptron decides everything: hands (4 outputs) + turn (5th) ---
 	_brain_out = net.forward(sense(_nearest_bot(), _get_player()))
-	# выходы сети сглаживаем: без этого цель руки прыгает каждый кадр и рука
-	# быстро осциллирует туда-сюда вокруг неё
 	var k_s := 1.0 - exp(-OUT_SMOOTH * dt)
 	for k in 5:
 		_out_s[k] = lerpf(float(_out_s[k]), float(_brain_out[k]), k_s)
-	# угловая скорость с инерцией: разгоняется/гаснет с YAW_ACCEL
-	yaw_vel = move_toward(yaw_vel, clampf(float(_out_s[4]), -1.0, 1.0) * TURN_SPEED, YAW_ACCEL * dt)
-	yaw += yaw_vel * dt
-	rotation = Vector3(0.0, yaw, 0.0)
-	var goals: Array[Vector3] = []
-	for i in 2:
-		var fwd := float(_out_s[i * 2]) * MAX_FWD
-		var up := float(_out_s[i * 2 + 1]) * MAX_UP
-		var side := SIDE_X if i == 0 else -SIDE_X
-		# цель руки: up > 0 — над полом, up < 0 — «давим в пол» (рука упрётся, тело толкнёт)
-		goals.append(global_transform * Vector3(side, up, fwd))
 
-	for i in 2:
-		if attached[i]:
-			if goals[i].y > 0.30 + position.y:
-				attached[i] = false
-				hand_v[i] = Vector3.ZERO
-			continue
-		var delta: Vector3 = goals[i] - hands[i]
-		var l := delta.length()
-		# рука — критически затухающая система (PD): тянется к цели по расстоянию
-		# и тормозит по своей скорости. Без перелёта и звона туда-сюда.
-		var a: Vector3 = delta * HAND_KP - hand_v[i] * HAND_KD
-		if a.length() > HAND_ACCEL:
-			a = a.normalized() * HAND_ACCEL
-		hand_v[i] += a * dt
-		if hand_v[i].length() > HAND_SPEED:
-			hand_v[i] = hand_v[i].normalized() * HAND_SPEED
-		hands[i] += hand_v[i] * dt
-		hands[i].y = maxf(hands[i].y, 0.0)
-		if hands[i].y <= 0.0 and hand_v[i].y < 0.0:
-			hand_v[i].y = 0.0   # пол не продавить: рука упирается, скорость вниз гаснет
-		if position.y <= 0.01 and hands[i].y <= GROUND_Y and goals[i].y <= 0.12:
-			hands[i].y = 0.0
-			attached[i] = true
-			hand_v[i] = Vector3.ZERO
-
-	# --- body pulled toward the planted hands (that is the walking) ---
-	var accel := Vector3.ZERO
-	var body_c := Vector3(position.x, position.y + BODY_C.y, position.z)
-	for i in 2:
-		if not attached[i]:
-			continue
-		var d := Vector3(hands[i].x - position.x, 0.0, hands[i].z - position.z)
-		var dd := d.length()
-		if dd > REST_DIST:
-			accel += d / dd * PULL_ACCEL * clampf((dd - REST_DIST) / 0.5, 0.0, 1.0)
-		# отталкивание: рука упёрлась в пол, а сеть давит целью ниже пола —
-		# плечо толкает тело от опоры. Сила ограничена, рука работает до ARM_LEN:
-		# выпрямилась — оторвалась, дальше баллистика. Никаких волшебных импульсов.
-		var press := clampf((hands[i].y - goals[i].y) / PUSH_FULL, 0.0, 1.0)
-		if press > 0.0:
-			var away: Vector3 = body_c - hands[i]
-			if away.length() < 0.05:
-				away = Vector3.UP
-			accel += away.normalized() * PUSH_ACCEL * press
-			if body_c.distance_to(hands[i]) > ARM_LEN:
-				attached[i] = false
-				hand_v[i] = Vector3.ZERO
-	# тяга тела тоже инерционна: желаемое ускорение не подаётся мгновенно
-	_body_acc = _body_acc.lerp(accel, clampf(BODY_ACCEL_LERP * dt, 0.0, 1.0))
-	vel.x += _body_acc.x * dt
-	vel.z += _body_acc.z * dt
-	vel.y += _body_acc.y * dt
-	vel *= exp(-FRICTION * dt)
-
-	# --- gravity, flight, knockbacks ---
-	if not grounded:
-		if _bounce_t > 0.0:
-			_bounce_t -= dt
-			vel.y += _bounce_acc * dt
-		vel.y -= GRAV * dt
-		air_spin_speed = move_toward(air_spin_speed, air_spin_target, SPIN_ACCEL * dt)
-		air_spin += air_spin_speed * dt
-	position.x += vel.x * dt
-	position.z += vel.z * dt
-	position.y += vel.y * dt
-	if position.y <= 0.0:
-		position.y = 0.0
-		if vel.y < -3.0 and _bounce_t <= 0.0:
-			# отскок: падение не обрезается — за BOUNCE_TIME скорость гасится
-			# и уходит вверх с ускорением ~ BOUNCE_ACCEL (никакого скачка в кадре)
-			_bounce_acc = -vel.y * 1.5 / BOUNCE_TIME
-			_bounce_t = BOUNCE_TIME
-			attached[0] = false
-			attached[1] = false
-			air_spin_target = 0.0
-		elif _bounce_t > 0.0:
-			pass  # отскок ещё разгоняется
-		else:
-			vel.y = 0.0
-			grounded = true
-			airborne = false
-			air_spin = 0.0
-			air_spin_speed = 0.0
-			air_spin_target = 0.0
-			_bounce_t = 0.0
-	else:
-		grounded = false
-
-	var sp := Vector2(vel.x, vel.z).length()
-	var cap := SPEED * 1.6
-	if sp > cap:
-		# мягко гасим превышение скорости, а не обрезаем рывком
-		var damp := clampf((sp - cap) / sp * 6.0 * dt, 0.0, 1.0)
-		vel.x *= 1.0 - damp
-		vel.z *= 1.0 - damp
-	_collide(dt)
-
-	# --- hand velocities → punches on other bots ---
-	for i in 2:
-		hand_vel[i] = (hands[i] - prev_hands[i]) / dt
-		prev_hands[i] = hands[i]
-	if _hit_cd <= 0.0:
-		for i in 2:
-			if hand_vel[i].length() < HIT_SPEED:
-				continue
-			for b in get_tree().get_nodes_in_group("bot"):
-				if b == self or not is_instance_valid(b) or not b.has_method("be_hit"):
-					continue
-				if hands[i].distance_to(b.global_position + BODY_C) < 0.6:
-					b.be_hit(hand_vel[i] * 0.75 + Vector3.UP * 1.4, self)
-					net.reinforce(0.05)   # награда: удар попал
-					_hit_cd = 0.45
-					break
-			if _hit_cd > 0.0:
-				break
-
-	_slap_check()
+	_drive(dt)
+	_punch_check()
+	_pet_check()
 	_penalties(dt)
 	_pose()
 
 
-## Наказания за телесную дичь и залипание:
-##  • повторение одного и того же действия подряд
-##  • рывки скорости (теперь в основном гасятся инерцией)
-##  • растянутые/вывернутые руки (изгибы, которые IK вынужден дотягивать)
+## Мозг просит — тело отвечает силами: серво каждой ладони, вестибулярка и поворот торса.
+func _drive(dt: float) -> void:
+	var axes := _fwd_axes()
+	var f: Vector3 = axes[0]
+	var r: Vector3 = axes[1]
+	var c := _torso.global_position
+	for i in 2:
+		var side := SIDE_X if i == 0 else -SIDE_X
+		# цель ладони в мире: вбок/вперёд/вверх относительно торса; up отсчитывается
+		# от «пола под торсом», поэтому отрицательный выход = давим в пол
+		var goal: Vector3 = c + r * side + f * (float(_out_s[i * 2]) * MAX_FWD) \
+			+ Vector3.UP * (float(_out_s[i * 2 + 1]) * MAX_UP - TORSO_Y)
+		_servo(i, goal)
+
+	# вестибулярка: торс сам подтягивается в вертикаль (момент ограничен)
+	var up: Vector3 = _torso.global_transform.basis.y.normalized()
+	var corr: Vector3 = Vector3.UP.cross(up)
+	var w: Vector3 = _torso.angular_velocity
+	var torque: Vector3 = corr * BAL_KP - Vector3(w.x, 0.0, w.z) * BAL_KD
+	torque = torque.limit_length(BAL_MAX)
+	_torso.apply_torque(torque)
+	# пятый выход — поворот вправо-влево
+	_torso.apply_torque(Vector3.UP * (float(_out_s[4]) * TURN_TORQUE))
+
+
+## Рука — это серво: сила пропорциональна промаху и гасится скоростью ладони.
+## Сила прикладывается В ЛАДОНЬ, поэтому момент закручивает предплечье, elbow-сустав
+## тянет плечо, плечевой — торс, а столкновения решает движок.
+func _servo(i: int, goal: Vector3) -> void:
+	var fore: RigidBody3D = _fore[i]
+	var tip := _palm(i)
+	var off := tip - fore.global_position
+	var v: Vector3 = fore.linear_velocity + fore.angular_velocity.cross(off)
+	var force: Vector3 = (goal - tip) * HAND_KP - v * HAND_KD
+	if force.length() > HAND_FORCE:
+		force = force.normalized() * HAND_FORCE
+	fore.apply_force(force, off)
+
+
+func _punch_check() -> void:
+	if _hit_cd > 0.0:
+		return
+	for i in 2:
+		var fore: RigidBody3D = _fore[i]
+		var tip := _palm(i)
+		var v: Vector3 = fore.linear_velocity + fore.angular_velocity.cross(tip - fore.global_position)
+		if v.length() < HIT_SPEED:
+			continue
+		for b in get_tree().get_nodes_in_group("bot"):
+			if b == self or not is_instance_valid(b):
+				continue
+			if tip.distance_to(b.get_center()) < 0.6:
+				net.reinforce(0.05)   # награда: удар попал
+				_hit_cd = 0.45
+				return
+
+
+func _pet_check() -> void:
+	var pl = _get_player()
+	if pl == null:
+		return
+	for i in 2:
+		var hp: Vector3 = pl.loco.hand_pos[i]
+		if hp.distance_to(_torso.global_position) > 0.62:
+			continue
+		if pl._hand_vel[i].length() < 1.6 and t - _last_pet > 0.6:
+			_last_pet = t
+			net.reinforce(0.06)
+			scared_t = 0.0
+
+
+## Наказания за телесную дичь: долбить одно и то же действие, лежать плашмя.
 func _penalties(dt: float) -> void:
 	if net == null:
 		return
 	_pen_t -= dt
-	# 1) повторение: одна и та же подпись выхода слишком долго
 	var sig := roundf(float(_brain_out[0]) * 4.0) * 100000.0 + roundf(float(_brain_out[1]) * 4.0) * 1000.0 + roundf(float(_brain_out[2]) * 4.0) * 10.0 + roundf(float(_brain_out[3]) * 4.0)
 	if absf(sig - _last_sig) < 0.5:
 		_sig_same += 1
 	else:
 		_sig_same = 0
 		_last_sig = sig
-	if _sig_same > 45 and _pen_t <= 0.0:   # ~0.6 с одно и то же
+	if _sig_same > 45 and _pen_t <= 0.0:
 		net.reinforce(-0.03)
 		_sig_same = 0
 		_pen_t = 0.25
-	# 2) рывок скорости. С инерцией тело само не рвёт больше ~80 м/с², так что
-	# порог ловит только внешние пинки (удар уже штрафуется в be_hit отдельно)
-	var acc := (vel - _prev_vel).length() / maxf(dt, 0.001)
-	if acc > 90.0 and _pen_t <= 0.0:
-		net.reinforce(-0.02)
-		_pen_t = 0.25
-	# 3) растянутые руки = неестественный изгиб
-	var body := position + BODY_C
-	var worst := 0.0
-	for i in 2:
-		worst = maxf(worst, hands[i].distance_to(body))
-	if worst > 0.9 and _pen_t <= 0.0:
-		net.reinforce(-0.025)
-		_pen_t = 0.25
-	_prev_vel = vel
+	var up_y: float = _torso.global_transform.basis.y.y
+	if up_y < 0.35 and _pen_t <= 0.0:
+		net.reinforce(-0.02)   # валяется на боку
+		_pen_t = 0.5
 
 
-func _slap_check() -> void:
-	var pl = _get_player()
-	if pl == null:
-		return
-	for i in 2:
-		var hp: Vector3 = pl.loco.hand_pos[i]
-		if hp.distance_to(global_position + BODY_C) > 0.62:
-			continue
-		var hv: Vector3 = pl._hand_vel[i]
-		if hv.length() < 1.6:
-			# рука рядом, но без удара — погладили: награда, настроение вверх
-			if net != null and t - _last_pet > 0.6:
-				_last_pet = t
-				net.reinforce(0.06)
-				scared_t = 0.0
-			continue
-		be_hit(hv * 0.9 + Vector3.UP * 1.6, pl)
-		return
-
-
+## Удар напрямую (в обычной драке импульсы передаёт сам движок через столкновения).
 func be_hit(impulse: Vector3, _from) -> void:
-	if _held[0] or _held[1]:
+	if _held[0] != null or _held[1] != null:
 		return
-	vel = impulse.limit_length(11.0)
-	vel.y = maxf(vel.y, 0.0)
-	grounded = false
-	airborne = true
-	air_spin = 0.0
-	air_spin_target = randf_range(-8.0, 8.0)
-	air_spin_speed = 0.0   # раскрутится с инерцией
+	_torso.apply_central_impulse(impulse.limit_length(11.0) * _torso.mass)
 	scared_t = 3.0
-	attached[0] = false
-	attached[1] = false
 	if net != null:
-		net.reinforce(-0.08)  # наказание: получил по башке
+		net.reinforce(-0.08)
 
 
-func _collide(dt: float) -> void:
-	# столкновения тоже с инерцией: нормальную скорость стена гасит за несколько
-	# кадров (WALL_DAMP), а не обнуляет в один кадр
-	var k := clampf(WALL_DAMP * dt, 0.0, 1.0)
-	var rr := Vector2(position.x, position.z).length()
-	if rr > ARENA_HALF:
-		var nn := Vector2(position.x, position.z) / rr
-		position.x = nn.x * ARENA_HALF
-		position.z = nn.y * ARENA_HALF
-		var vn0 := vel.x * nn.x + vel.z * nn.y
-		if vn0 > 0.0:
-			vel.x -= nn.x * vn0 * k
-			vel.z -= nn.y * vn0 * k
-	for o in obstacles:
-		var c: Vector2 = o[0]
-		var r: float = o[1]
-		var d := Vector2(position.x - c.x, position.z - c.y)
-		var dd := d.length()
-		if dd < r + BODY_RADIUS:
-			if dd < 0.0001:
-				d = Vector2.RIGHT
-				dd = 1.0
-			var n := d / dd
-			position.x = c.x + n.x * (r + BODY_RADIUS)
-			position.z = c.y + n.y * (r + BODY_RADIUS)
-			var vn := vel.x * n.x + vel.z * n.y
-			if vn < 0.0:
-				vel.x -= n.x * vn * k
-				vel.z -= n.y * vn * k
-
+# ============================ аватар ============================
 
 func _pose() -> void:
-	var theta := yaw + PI  # the model faces -Z, the sim's forward is +Z
-	var b := Basis(Vector3.UP, theta)
-	if airborne:
-		b = Basis(Vector3.UP, theta) * Basis(Vector3.RIGHT, air_spin)
-	var head := Transform3D(b, Vector3(position.x, EYE_H + position.y, position.z))
-	var h: Array[Transform3D] = [
-		Transform3D(b, hands[0] + Vector3(0, position.y, 0)),
-		Transform3D(b, hands[1] + Vector3(0, position.y, 0))]
-	avatar.pose(head, h, [[0.6, 0.3, 0.2], [0.6, 0.3, 0.2]])
-
-
-func _pose_flail() -> void:
-	var theta := yaw + PI
-	var b := Basis(Vector3.UP, theta)
-	var p := global_position
-	var head := Transform3D(b, Vector3(p.x, EYE_H + p.y, p.z))
-	var w := sin(t * 14.0)
-	var h: Array[Transform3D] = []
+	var s: float = absf(avatar.model.scale.x)
+	var tp := _torso.global_position
+	var yaw: float = _torso.global_transform.basis.get_euler().y
+	var eye := tp + Vector3(0, avatar.EYE.y * s - TORSO_Y, 0)
+	var head := Transform3D(Basis(Vector3.UP, yaw), eye)
+	var hands: Array[Transform3D] = []
 	for i in 2:
-		var sx := 0.32 if i == 0 else -0.32
-		var hp := Vector3(p.x, p.y + 0.55 + 0.2 * (w if i == 0 else -w), p.z) + b * Vector3(sx, 0.0, 0.2)
-		h.append(Transform3D(b, hp))
-	avatar.pose(head, h, [[0.8, 0.4, 0.3], [0.8, 0.4, 0.3]])
+		var f := _fore[i]
+		var tf := f.global_transform
+		var finger_dir := (tf.basis * Vector3.DOWN).normalized()
+		var z := -finger_dir
+		var x := Vector3.UP.cross(z)
+		if x.length_squared() < 1e-4:
+			x = Vector3.RIGHT
+		x = x.normalized()
+		var y := z.cross(x)
+		var palm := tf.origin + finger_dir * (_fore_h[i] * 0.5)
+		hands.append(Transform3D(Basis(x, y, z), palm))
+	avatar.pose(head, hands, [[0.35, 0.15, 0.2], [0.35, 0.15, 0.2]])
 
 
-## --- grabbable API (called by MonkePlayer) ----------------------------------------------------
+# ============================ игрок берёт в руки ============================
 
 func try_grab(hand: int, at: Vector3, _aim: Basis) -> bool:
-	if _held[hand] or airborne:
+	if _held[hand] != null:
 		return false
-	if (global_position + BODY_C).distance_to(at) > 0.95:
+	var best: RigidBody3D = null
+	var best_d := GRAB_RADIUS
+	for body in _bodies:
+		var d := body.global_position.distance_to(at)
+		if d < best_d:
+			best_d = d
+			best = body
+	if best == null:
 		return false
-	_held[hand] = true
-	_off[hand] = global_position - at
-	vel = Vector3.ZERO
-	_body_acc = Vector3.ZERO
-	hand_v[0] = Vector3.ZERO
-	hand_v[1] = Vector3.ZERO
+	_held[hand] = best
+	best.collision_layer = 2  # вне маски хватов игрока, чтобы не толкать его риг
+	_grab_local[hand] = best.to_local(at)
+	best.gravity_scale = 0.4
+	best.sleeping = false
 	return true
 
 
-func drag_grab(hand: int, target_pos: Vector3, dt: float) -> void:
-	var goal := target_pos + _off[hand]
-	var v := (goal - global_position) / maxf(dt, 0.001)
-	position = Vector3(goal.x, maxf(goal.y, 0.0), goal.z)
-	global_position = goal
-	vel = Vector3(v.x, 0.0, v.z).limit_length(12.0)
+func drag_grab(hand: int, target: Vector3, dt: float) -> void:
+	var body: RigidBody3D = _held[hand]
+	if body == null or not is_instance_valid(body):
+		return
+	var goal := target - body.global_transform.basis * _grab_local[hand]
+	var v := (goal - body.global_position) / maxf(dt, 0.001)
+	body.linear_velocity = v.limit_length(MAX_DRAG_SPEED)
+	body.angular_velocity *= 0.8
+	body.sleeping = false
 
 
 func release_grab(hand: int) -> void:
-	_held[hand] = false
-	if _held[0] or _held[1]:
-		return
-	var pl = _get_player()
-	if pl != null:
-		be_hit(pl._hand_vel[hand] * 1.15 + Vector3.UP * 0.8, pl)
-	vel = vel.limit_length(11.0)
-	scared_t = 3.0
+	var body: RigidBody3D = _held[hand]
+	_held[hand] = null
+	if body != null and is_instance_valid(body):
+		if not (body in _held):
+			body.collision_layer = 1
+		body.gravity_scale = 1.0
+		body.linear_velocity = body.linear_velocity.limit_length(12.0)
