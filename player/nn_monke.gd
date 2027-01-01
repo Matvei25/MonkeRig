@@ -9,6 +9,7 @@ extends Node3D
 
 const NET_SCRIPT := preload("res://player/nn_net.gd")
 const WEIGHTS := "res://assets/nn/walk_net.json"
+const BRAIN_SHAPE := [17, 32, 32, 4]  # большой мозг: 17 → 32 → 32 → 4
 
 const ARENA_HALF := 9.0
 const SPEED := 4.5
@@ -52,6 +53,7 @@ var airborne := false
 var air_spin := 0.0
 var air_spin_speed := 0.0
 var _hit_cd := 0.0
+var _last_pet := -99.0
 var _brain_out: Array = [0.0, 0.0, 0.0, 0.0]
 
 # grabbed by the player
@@ -68,11 +70,8 @@ func _ready() -> void:
 	add_child(a)
 	avatar = a
 	avatar.set_name_tag(bot_name)
-	net = NET_SCRIPT.load_json(WEIGHTS)
-	if net == null:
-		push_warning("bot: no weights at " + WEIGHTS)
-		net = NET_SCRIPT.new()
-	# каждый бот — своя мутация того же перцептрона: у всех разные походки и закидоны
+	# большой мозг 17→32→32→4, выращенный из обученного walk_net, у каждого своя мутация
+	net = NET_SCRIPT.load_expanded(WEIGHTS, BRAIN_SHAPE)
 	var rng := RandomNumberGenerator.new()
 	rng.randomize()
 	var wild := rng.randf_range(0.08, 0.45)
@@ -272,6 +271,7 @@ func _physics_process(dt: float) -> void:
 					continue
 				if hands[i].distance_to(b.global_position + BODY_C + Vector3(0, b.position.y, 0)) < 0.6:
 					b.be_hit(hand_vel[i] * 0.75 + Vector3.UP * 1.4, self)
+					net.reinforce(0.05)   # награда: удар попал
 					_hit_cd = 0.45
 					break
 			if _hit_cd > 0.0:
@@ -310,6 +310,11 @@ func _slap_check() -> void:
 			continue
 		var hv: Vector3 = pl._hand_vel[i]
 		if hv.length() < 1.6:
+			# рука рядом, но без удара — погладили: награда, настроение вверх
+			if net != null and t - _last_pet > 0.6:
+				_last_pet = t
+				net.reinforce(0.06)
+				scared_t = 0.0
 			continue
 		be_hit(hv * 0.9 + Vector3.UP * 1.6, pl)
 		return
@@ -327,6 +332,8 @@ func be_hit(impulse: Vector3, _from) -> void:
 	scared_t = 3.0
 	attached[0] = false
 	attached[1] = false
+	if net != null:
+		net.reinforce(-0.08)  # наказание: получил по башке
 
 
 func _collide() -> void:
