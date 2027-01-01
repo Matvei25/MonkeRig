@@ -54,11 +54,45 @@ const FUR_TINT := preload("res://player/fur_tint.gdshader")
 const SKIN_MASK := preload("res://assets/models/monke_skin_mask.png")
 
 
+var _tag: Label3D
+
+
+## Change the fur colour at runtime (changer station). Face and belly stay natural.
+func set_fur_color(c: Color) -> void:
+	if c == fur_color:
+		return
+	fur_color = c
+	if is_node_ready():
+		_flat_look()
+
+
+## Name written on the monke's chest (like Gorilla Tag), not floating: it turns with the body.
+## Empty text removes the tag.
+func set_name_tag(text: String) -> void:
+	if text == "":
+		if _tag != null:
+			_tag.queue_free()
+			_tag = null
+		return
+	if _tag == null:
+		_tag = Label3D.new()
+		_tag.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+		_tag.font_size = 48
+		_tag.pixel_size = 0.0016
+		_tag.outline_size = 12
+		_tag.outline_modulate = Color(0, 0, 0, 0.9)
+		_tag.position = Vector3(0, 0.42, -0.19)
+		_tag.rotation = Vector3(0, PI, 0)  # the model faces -Z
+		add_child(_tag)
+	_tag.text = text
+
+
 ## Matte, crisp-pixel materials (own copies, so each monke can have its own fur colour).
 ## A fur colour only tints the fur: the face island of the atlas stays natural (fur_tint.gdshader).
 func _flat_look() -> void:
 	for mi: MeshInstance3D in model.find_children("*", "MeshInstance3D", true, false):
 		for s in mi.mesh.get_surface_count():
+			mi.set_surface_override_material(s, null)
 			var m := mi.mesh.surface_get_material(s) as BaseMaterial3D
 			if m == null:
 				continue
@@ -106,8 +140,10 @@ func pose(head: Transform3D, hands: Array[Transform3D], curl := [[0.0, 0.0, 0.0]
 	var skb := sk.basis.orthonormalized()
 	var hr := skeleton.get_bone_global_rest(_head)
 	var hb := (skb.inverse() * head.basis.orthonormalized()) * hr.basis
+	# The head is NOT shrunk any more: seen from inside it is backface-culled anyway, and the
+	# mirror camera needs a whole monke (a tiny head shows up as a headless reflection).
 	if _first_person:
-		hb = hb * Basis.from_scale(Vector3.ONE * 0.001)
+		pass
 	skeleton.set_bone_global_pose(_head, Transform3D(hb, hr.origin))
 	for i in 2:
 		_ik(i, sk.affine_inverse() * hands[i].origin, skb.inverse() * hands[i].basis.orthonormalized())

@@ -53,7 +53,25 @@ var _stale_dt := 0.0
 @onready var avatar: MonkeAvatar = get_node_or_null("MonkeAvatar")
 
 
+## Your name and fur colour (set by the changer station in the map).
+var player_name := "Матвей"
+var fur_color := Color.WHITE
+
+
+func set_player_color(c: Color) -> void:
+	fur_color = c
+	if avatar:
+		avatar.set_fur_color(c)
+
+
+func set_player_name(n: String) -> void:
+	player_name = n
+	if avatar:
+		avatar.set_name_tag(n)
+
+
 func _ready() -> void:
+	add_to_group("player")
 	collision_layer = 2
 	collision_mask = WORLD_MASK
 	respawn_at = global_position
@@ -110,6 +128,8 @@ func _ready() -> void:
 		_flat_cam.make_current()
 	if avatar:
 		avatar.set_first_person(true)  # the camera sits inside your own head
+		avatar.set_name_tag(player_name)
+		avatar.set_fur_color(fur_color)
 
 
 ## Move the monke somewhere without flinging it.
