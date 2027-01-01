@@ -23,12 +23,15 @@ const BODY_RADIUS := 0.45
 const SIDE_X := 0.28
 const EYE_H := 0.606
 const GRAV := 13.0
-const LEAP_UP := 0.55   # net commands both hands higher than this → leap
+const LEAP_UP := 0.55   # сеть просит обе руки выше этого → кандидат на прыжок
+const LEAP_HANDS_UP := 0.5   # м — обе руки реально подняты (иначе прыжок «без рук»)
 # инерция: ни руки, ни поворот, ни тяга тела не меняют скорость мгновенно
 const TURN_SPEED := 4.5
 const YAW_ACCEL := 12.0      # рад/с² — голова доворачивается, а не щёлкает
-const HAND_ACCEL := 26.0     # м/с² — рука разгоняется и тормозит постепенно
-const HAND_BRAKE := 0.25     # м — с какого расстояния рука начинает тормозить у цели
+const HAND_ACCEL := 26.0     # м/с² — предел ускорения руки
+const HAND_KP := 100.0       # 1/с² — PD-контроллер руки: жёсткость (ω ≈ 10)
+const HAND_KD := 20.0        # 1/с — демпфирование, критическое = 2ω (без перелёта и болтанки)
+const OUT_SMOOTH := 12.0     # 1/с — сглаживание выходов сети, чтобы цели рук не дёргались
 const BODY_ACCEL_LERP := 10.0  # 1/с — тяга тела догоняет желаемую, а не прыгает
 const LEAP_HOLD := 0.22      # с — обе руки вверху должны продержаться, чтобы «зарядить» прыжок
 const LEAP_ACCEL := 45.0     # м/с² — взлёт набирает вертикальную скорость, а не телепортирует
@@ -74,6 +77,7 @@ var _last_sig := -999.0
 var _sig_same := 0
 var _last_pet := -99.0
 var _brain_out: Array = [0.0, 0.0, 0.0, 0.0]
+var _out_s: Array = [0.0, 0.0, 0.0, 0.0, 0.0]   # сглаженные выходы сети (ими и управляем)
 
 # grabbed by the player
 var _held: Array = [false, false]
@@ -121,6 +125,8 @@ func reset(p: Vector3) -> void:
 	_bounce_t = 0.0
 	hand_v[0] = Vector3.ZERO
 	hand_v[1] = Vector3.ZERO
+	for k in 5:
+		_out_s[k] = 0.0
 	scared_t = 0.0
 	rotation = Vector3(0.0, yaw, 0.0)
 	hands[0] = global_transform * Vector3(SIDE_X, 0.02, 0.45)
@@ -205,21 +211,27 @@ func _physics_process(dt: float) -> void:
 
 	# --- the perceptron decides everything: hands (4 outputs) + turn (5th) ---
 	_brain_out = net.forward(sense(_nearest_bot(), _get_player()))
+	# выходы сети сглаживаем: без этого цель руки прыгает каждый кадр и рука
+	# быстро осциллирует туда-сюда вокруг неё
+	var k_s := 1.0 - exp(-OUT_SMOOTH * dt)
+	for k in 5:
+		_out_s[k] = lerpf(float(_out_s[k]), float(_brain_out[k]), k_s)
 	# угловая скорость с инерцией: разгоняется/гаснет с YAW_ACCEL
-	yaw_vel = move_toward(yaw_vel, clampf(float(_brain_out[4]), -1.0, 1.0) * TURN_SPEED, YAW_ACCEL * dt)
+	yaw_vel = move_toward(yaw_vel, clampf(float(_out_s[4]), -1.0, 1.0) * TURN_SPEED, YAW_ACCEL * dt)
 	yaw += yaw_vel * dt
 	rotation = Vector3(0.0, yaw, 0.0)
 	var goals: Array[Vector3] = []
 	for i in 2:
-		var fwd := float(_brain_out[i * 2]) * MAX_FWD
-		var up := (float(_brain_out[i * 2 + 1]) * 0.5 + 0.5) * MAX_UP
+		var fwd := float(_out_s[i * 2]) * MAX_FWD
+		var up := (float(_out_s[i * 2 + 1]) * 0.5 + 0.5) * MAX_UP
 		var side := SIDE_X if i == 0 else -SIDE_X
 		goals.append(global_transform * Vector3(side, up + position.y, fwd))
 
-	# both hands thrown high at once = a leap (decided by the net, not by us).
-	# Сеть должна подержать руки вверху LEAP_HOLD — замах; затем подъём набирается
-	# с ускорением LEAP_ACCEL, а не мгновенным скачком скорости.
-	var windup: bool = goals[0].y > position.y + LEAP_UP and goals[1].y > position.y + LEAP_UP
+	# Прыжок = обе руки реально задраны вверх (по самим рукам, а не по цели сети —
+	# иначе бот отталкивался от пола, пока руки ещё внизу) и сеть держит их там
+	# LEAP_HOLD — замах; затем подъём набирается с ускорением LEAP_ACCEL.
+	var windup: bool = goals[0].y > position.y + LEAP_UP and goals[1].y > position.y + LEAP_UP \
+		and hands[0].y - position.y > LEAP_HANDS_UP and hands[1].y - position.y > LEAP_HANDS_UP
 	if grounded and not airborne:
 		if windup:
 			_leap_charge += dt
@@ -245,12 +257,14 @@ func _physics_process(dt: float) -> void:
 			continue
 		var delta: Vector3 = goals[i] - hands[i]
 		var l := delta.length()
-		# рука тянет к цели как скорость, а не позиция: разгон/торможение с HAND_ACCEL,
-		# у цели плавно сбрасывает скорость (HAND_BRAKE) — резких рывков нет
-		var want := Vector3.ZERO
-		if l > 0.001:
-			want = delta / l * HAND_SPEED * clampf(l / HAND_BRAKE, 0.0, 1.0)
-		hand_v[i] = hand_v[i].move_toward(want, HAND_ACCEL * dt)
+		# рука — критически затухающая система (PD): тянется к цели по расстоянию
+		# и тормозит по своей скорости. Без перелёта и звона туда-сюда.
+		var a: Vector3 = delta * HAND_KP - hand_v[i] * HAND_KD
+		if a.length() > HAND_ACCEL:
+			a = a.normalized() * HAND_ACCEL
+		hand_v[i] += a * dt
+		if hand_v[i].length() > HAND_SPEED:
+			hand_v[i] = hand_v[i].normalized() * HAND_SPEED
 		hands[i] += hand_v[i] * dt
 		hands[i].y = maxf(hands[i].y, 0.0)
 		if position.y <= 0.01 and hands[i].y <= GROUND_Y and goals[i].y <= 0.12:
