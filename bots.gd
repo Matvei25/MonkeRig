@@ -1,5 +1,6 @@
 extends Node3D
-## Spawns a swarm of monke bots around the map: random fur colours, names and moods.
+## Spawns a swarm of NN monke bots (player/nn_monke.gd) around the map:
+## random fur colours, names and moods.
 
 @export var count := 12
 
@@ -23,14 +24,14 @@ var _rng := RandomNumberGenerator.new()
 
 func _ready() -> void:
 	_rng.seed = 20270101
-	var scr: Script = load("res://player/bot.gd")
+	var scr: Script = load("res://player/nn_monke.gd")
 	for i in count:
 		var b = scr.new()
 		b.bot_name = NAMES[i % NAMES.size()]
 		b.fur_color = COLORS[(i * 3 + 1) % COLORS.size()]
 		b.start_mode = i % 6
+		b.position = _spot()
 		add_child(b)
-		b.global_position = _spot()
 
 
 func _spot() -> Vector3:
