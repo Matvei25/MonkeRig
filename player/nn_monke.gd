@@ -9,7 +9,8 @@ extends Node3D
 ## Прижал ладони к полу сильнее себя — отжался и полетел, пока руки не выпрямились.
 ## Зацепился ладонями впереди — подтянул тело. Всё из положения конечностей.
 ## Голова крутится сама (смотрит на предмет/бота/игрока), ладонь подхватывает
-## предмет (группа item) и держит его, касания тел — входы сети.
+## предмет (группа item) и держит его, касания тел — входы сети. У бота есть задание
+## (принести предмет, подойти к боту/игроку) — за шаги к цели сеть получает награду.
 
 const NET_SCRIPT := preload("res://player/nn_net.gd")
 const WEIGHTS := "res://assets/nn/walk_net.json"
@@ -50,9 +51,20 @@ const HEAD_TARGET_RANGE := 12.0
 
 # --- предметы ---
 const PICK_RADIUS := 0.32                  # м — ладонь рядом с предметом = берёт
-const CARRY_TIME := 5.0                    # с — сколько держит, потом отпускает
+const CARRY_TIME := 10.0                   # с — сколько держит, потом отпускает
 const CARRY_SPEED := 10.0
 const CARRY_LEASH := 1.0                   # м — вырвалось дальше = отпускает
+
+# --- задания ---
+const TASK_TIME := 25.0                    # с на задание, потом новое
+const TASK_ARRIVE := 0.7                   # м — «пришёл к предмету»
+const TASK_DELIVER := 0.9                  # м — «донёс до точки»
+const TASK_VISIT := 0.9                    # м — «подошёл к боту»
+const TASK_VISIT_PLAYER := 1.2
+const DROP_ZONES := [
+	Vector3(0.0, 0.0, 4.0), Vector3(6.0, 0.0, 2.0), Vector3(-6.0, 0.0, -1.0),
+	Vector3(-3.0, 0.0, -8.0), Vector3(3.5, 0.0, -8.0),
+]
 
 @export var bot_name := "Нейро-монки"
 @export var fur_color := Color(0.55, 0.72, 1.0)
@@ -86,6 +98,12 @@ var _carry_t: Array[float] = [0.0, 0.0]
 var _touch_item := false
 var _touch_bot := false
 var _touch_player := false
+
+var task := {}                             # текущее задание
+var _task_t := 0.0
+var _task_stage := 0
+var _task_last_d := -1.0
+var _task_label: Label3D
 
 
 func _ready() -> void:
@@ -337,6 +355,157 @@ func _hold_update(dt: float) -> void:
 			_drop_item(i)
 
 
+# ============================ задания ============================
+
+## Кто чем занят: «взять банан и принести», «подойти к боту», «подойти к игроку».
+## Награда — за каждый шаг к цели (shaping), за этапы и за выполнение.
+func _new_task() -> void:
+	var k := "roam"
+	var r := randf()
+	if r < 0.5:
+		k = "fetch"
+	elif r < 0.75:
+		k = "visit"
+	elif _get_player() != null:
+		k = "visit_player"
+	task = {"kind": k}
+	_task_stage = 0
+	_task_t = TASK_TIME
+	_task_last_d = -1.0
+	if k == "fetch":
+		var it := _nearest_item(60.0)
+		if it != null:
+			task["item"] = it
+			task["dest"] = DROP_ZONES[randi() % DROP_ZONES.size()]
+		else:
+			task = {"kind": "visit"}
+			k = "visit"
+	if k == "visit":
+		var foe = _nearest_bot(60.0)
+		if foe != null:
+			task["target"] = foe
+		else:
+			task = {"kind": "roam"}
+	_task_label_update()
+
+
+func _carrying(it) -> bool:
+	return it != null and (_carry[0] == it or _carry[1] == it)
+
+
+func _task_point() -> Vector3:
+	match String(task.get("kind", "")):
+		"fetch":
+			if _task_stage >= 2:
+				return task["dest"]
+			var it = task.get("item")
+			if it != null and is_instance_valid(it):
+				return it.global_position
+			return task["dest"]
+		"visit":
+			var t = task.get("target")
+			if t != null and is_instance_valid(t):
+				return t.get_center()
+		"visit_player":
+			var pl = _get_player()
+			if pl != null:
+				return pl.global_position
+	return _torso.global_position
+
+
+func _task_label_update() -> void:
+	if _task_label == null or not is_instance_valid(_task_label):
+		var l := Label3D.new()
+		l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		l.font_size = 28
+		l.pixel_size = 0.0011
+		l.outline_size = 8
+		l.outline_modulate = Color(0, 0, 0, 0.85)
+		add_child(l)
+		_task_label = l
+	var text := "задание: гулять"
+	match String(task.get("kind", "")):
+		"fetch":
+			var it = task.get("item")
+			var what := "предмет"
+			if it != null and is_instance_valid(it) and it.has_method("title"):
+				what = it.title()
+			text = ("задание: несу %s" if _task_stage >= 2 else "задание: взять %s") % what
+		"visit":
+			var t = task.get("target")
+			text = "задание: к боту %s" % (t.bot_name if t != null and is_instance_valid(t) else "?")
+		"visit_player":
+			text = "задание: к игроку"
+	_task_label.text = text
+
+
+func _task_update(dt: float) -> void:
+	if task.is_empty():
+		_new_task()
+		return
+	_task_t -= dt
+	var kind := String(task.get("kind", ""))
+	if kind == "fetch" and _task_stage < 2:
+		var it0 = task.get("item")
+		if it0 == null or not is_instance_valid(it0) or (it0.is_taken() and not _carrying(it0)):
+			_new_task()
+			return
+	elif kind == "visit":
+		var t0 = task.get("target")
+		if t0 == null or not is_instance_valid(t0):
+			_new_task()
+			return
+	elif kind == "visit_player" and _get_player() == null:
+		_new_task()
+		return
+
+	var d: float = _task_point().distance_to(_torso.global_position)
+	if _task_last_d >= 0.0:
+		var dd := d - _task_last_d
+		if dd < -0.002:
+			net.reinforce(minf(0.003, -dd * 0.02))   # стало ближе — молодца
+		elif dd > 0.002:
+			net.reinforce(-minf(0.001, dd * 0.008))
+	_task_last_d = d
+
+	match kind:
+		"fetch":
+			var it = task["item"]
+			if _task_stage == 0:
+				if d < TASK_ARRIVE:
+					_task_stage = 1
+					net.reinforce(0.06)
+					_task_last_d = -1.0
+					_task_label_update()
+			elif _task_stage == 1:
+				if _carrying(it):
+					_task_stage = 2
+					net.reinforce(0.1)
+					_task_last_d = -1.0
+					_task_label_update()
+			elif _task_stage == 2:
+				if not _carrying(it):
+					_new_task()
+					return
+				if d < TASK_DELIVER:
+					net.reinforce(0.25)
+					_new_task()
+					return
+		"visit":
+			if d < TASK_VISIT:
+				net.reinforce(0.15)
+				_new_task()
+				return
+		"visit_player":
+			if d < TASK_VISIT_PLAYER:
+				net.reinforce(0.15)
+				scared_t = 0.0
+				_new_task()
+				return
+	if _task_t <= 0.0:
+		_new_task()
+
+
 ## Куда смотрит голова: предмет в руке, ближайший предмет, бот или игрок.
 func _look_update(dt: float) -> void:
 	var target := Vector3.INF
@@ -462,6 +631,7 @@ func _physics_process(dt: float) -> void:
 	_touch_update()
 	_pickup_check()
 	_hold_update(dt)
+	_task_update(dt)
 	_look_update(dt)
 	_punch_check()
 	_pet_check()
@@ -601,6 +771,8 @@ func _pose() -> void:
 		var palm := tf.origin + finger_dir * (_fore_h[i] * 0.5)
 		hands.append(Transform3D(Basis(x, y, z), palm))
 	avatar.pose(head, hands, [[0.35, 0.15, 0.2], [0.35, 0.15, 0.2]])
+	if _task_label != null and is_instance_valid(_task_label):
+		_task_label.global_position = eye + Vector3.UP * 0.30
 
 
 # ============================ игрок берёт в руки ============================

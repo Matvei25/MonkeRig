@@ -61,6 +61,11 @@ func _build() -> void:
 	add_child(mesh)
 
 
+## Название для задания/метки.
+func title() -> String:
+	return {"banana": "банан", "cube": "кубик", "ball": "мячик"}.get(kind, "предмет")
+
+
 ## В руках у кого-то (бот или игрок) — брать нельзя.
 func is_taken() -> bool:
 	return holder != null or _player_held
