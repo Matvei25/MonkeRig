@@ -2,16 +2,18 @@ extends Node3D
 ## Нейро-монка: физический рэгдолл с мозгом.
 ## Тело — торс + две руки по два звена (RigidBody3D + суставы), всё сталкивается с
 ## настоящим миром: пол, ящики, стены, другие монки. Никаких «прыжков» и «скоростей»
-## в коде нет. Мозг (перцептрон 20 → 32 → 32 → 5) только говорит, КУДА тянуть ладони
+## в коде нет. Мозг (перцептрон 26 → 32 → 32 → 5) только говорит, КУДА тянуть ладони
 ## (4 выхода — цель левой/правой ладони: вперёд/вверх относительно торса) и куда
 ## поворачиваться (5-й). Рука тянется к цели силой (PD-серво → apply_force в ладонь),
 ## а дальше работает физика: цепь суставов тянет торс, пол и ящики толкают обратно.
 ## Прижал ладони к полу сильнее себя — отжался и полетел, пока руки не выпрямились.
 ## Зацепился ладонями впереди — подтянул тело. Всё из положения конечностей.
+## Голова крутится сама (смотрит на предмет/бота/игрока), ладонь подхватывает
+## предмет (группа item) и держит его, касания тел — входы сети.
 
 const NET_SCRIPT := preload("res://player/nn_net.gd")
 const WEIGHTS := "res://assets/nn/walk_net.json"
-const BRAIN_SHAPE := [20, 32, 32, 5]
+const BRAIN_SHAPE := [26, 32, 32, 5]
 
 # --- рэгдолл (размеры как у statue.gd) ---
 const TORSO_R := 0.16
@@ -40,6 +42,18 @@ const BAL_KD := 0.55          # Н·м/(рад/с)
 const BAL_MAX := 8.0          # Н·м — предел выпрямляющего момента
 const HIT_SPEED := 2.2
 
+# --- голова ---
+const HEAD_YAW_MAX := deg_to_rad(80.0)     # насколько голова сворачивает от торса
+const HEAD_PITCH_MAX := deg_to_rad(50.0)
+const HEAD_SMOOTH := 8.0                   # 1/с — голова поворачивается плавно
+const HEAD_TARGET_RANGE := 12.0
+
+# --- предметы ---
+const PICK_RADIUS := 0.32                  # м — ладонь рядом с предметом = берёт
+const CARRY_TIME := 5.0                    # с — сколько держит, потом отпускает
+const CARRY_SPEED := 10.0
+const CARRY_LEASH := 1.0                   # м — вырвалось дальше = отпускает
+
 @export var bot_name := "Нейро-монки"
 @export var fur_color := Color(0.55, 0.72, 1.0)
 
@@ -64,6 +78,14 @@ var _last_sig := -999.0
 var _sig_same := 0
 var _last_pet := -10.0
 var _player = null
+
+var _head_yaw := 0.0
+var _head_pitch := 0.0
+var _carry: Array = [null, null]          # предмет в ладони (per-hand)
+var _carry_t: Array[float] = [0.0, 0.0]
+var _touch_item := false
+var _touch_bot := false
+var _touch_player := false
 
 
 func _ready() -> void:
@@ -224,6 +246,131 @@ func _nearest_bot(max_d := 12.0) -> Node3D:
 	return best
 
 
+func _nearest_item(max_d := 12.0) -> RigidBody3D:
+	var best: RigidBody3D = null
+	var best_d := max_d
+	var c := _torso.global_position
+	for it in get_tree().get_nodes_in_group("item"):
+		if not is_instance_valid(it) or it.is_taken():
+			continue
+		var d: float = it.global_position.distance_to(c)
+		if d < best_d:
+			best_d = d
+			best = it
+	return best
+
+
+## Что бот чувствует кожей: касания предметов, других ботов и игрока.
+func _touch_update() -> void:
+	_touch_item = false
+	_touch_bot = false
+	_touch_player = false
+	for b in _bodies:
+		if not is_instance_valid(b):
+			continue
+		for o in b.get_colliding_bodies():
+			if o == null or not is_instance_valid(o):
+				continue
+			if o.is_in_group("item"):
+				_touch_item = true
+			elif o.is_in_group("bot"):
+				_touch_bot = true
+			elif o.is_in_group("player"):
+				_touch_player = true
+
+
+## Ладонь наткнулась на предмет — берём в руку.
+func _pickup_check() -> void:
+	for i in 2:
+		if _carry[i] != null or _held[i] != null:
+			continue
+		var tip := _palm(i)
+		var best: RigidBody3D = null
+		var best_d := PICK_RADIUS
+		for it in get_tree().get_nodes_in_group("item"):
+			if not is_instance_valid(it) or it.is_taken():
+				continue
+			var d: float = it.global_position.distance_to(tip)
+			if d < best_d:
+				best_d = d
+				best = it
+		if best != null:
+			_take_item(i, best)
+
+
+func _take_item(i: int, it: RigidBody3D) -> void:
+	_carry[i] = it
+	_carry_t[i] = CARRY_TIME
+	it.hold_by(self)
+	for b in _bodies:
+		if is_instance_valid(b):
+			it.add_collision_exception_with(b)  # своё тело предмет не толкает
+	it.sleeping = false
+
+
+func _drop_item(i: int) -> void:
+	var it = _carry[i]
+	_carry[i] = null
+	if it != null and is_instance_valid(it):
+		it.release_from(self)
+		for b in _bodies:
+			if is_instance_valid(b):
+				it.remove_collision_exception_with(b)
+
+
+## Предмет в ладони едет за ладонью; через CARRY_TIME (или если вырвался) — отпускает.
+func _hold_update(dt: float) -> void:
+	for i in 2:
+		var it = _carry[i]
+		if it == null:
+			continue
+		if not is_instance_valid(it) or it.holder != self:
+			_carry[i] = null
+			continue
+		_carry_t[i] -= dt
+		var goal := _palm(i)
+		var v: Vector3 = (goal - it.global_position) * 14.0
+		it.linear_velocity = v.limit_length(CARRY_SPEED)
+		it.angular_velocity *= 0.8
+		it.sleeping = false
+		if _carry_t[i] <= 0.0 or it.global_position.distance_to(goal) > CARRY_LEASH:
+			_drop_item(i)
+
+
+## Куда смотрит голова: предмет в руке, ближайший предмет, бот или игрок.
+func _look_update(dt: float) -> void:
+	var target := Vector3.INF
+	for i in 2:
+		var it = _carry[i]
+		if it != null and is_instance_valid(it):
+			target = it.global_position
+			break
+	if target == Vector3.INF:
+		var it := _nearest_item(HEAD_TARGET_RANGE)
+		if it != null:
+			target = it.global_position
+	if target == Vector3.INF:
+		var foe = _nearest_bot(8.0)
+		if foe != null:
+			target = foe.get_center()
+	if target == Vector3.INF:
+		var pl = _get_player()
+		if pl != null and pl.global_position.distance_to(_torso.global_position) < 10.0:
+			target = pl.global_position
+	var axes := _fwd_axes()
+	var f: Vector3 = axes[0]
+	var r: Vector3 = axes[1]
+	var yaw_d := 0.0
+	var pitch_d := 0.0
+	if target != Vector3.INF:
+		var dir := (target - _torso.global_position).normalized()
+		yaw_d = clampf(atan2(r.dot(dir), f.dot(dir)), -HEAD_YAW_MAX, HEAD_YAW_MAX)
+		pitch_d = clampf(asin(clampf(dir.y, -1.0, 1.0)), -HEAD_PITCH_MAX, HEAD_PITCH_MAX)
+	var k := 1.0 - exp(-HEAD_SMOOTH * dt)
+	_head_yaw = lerp_angle(_head_yaw, yaw_d, k)
+	_head_pitch = lerpf(_head_pitch, pitch_d, k)
+
+
 func _fwd_axes() -> Array:
 	var f: Vector3 = _torso.global_transform.basis.z
 	f.y = 0.0
@@ -233,8 +380,9 @@ func _fwd_axes() -> Array:
 	return [f, Vector3.UP.cross(f)]
 
 
-## 20 входов относительно торса: где ближайший собрат и игрок, своя скорость,
-## где ладони (вперёд/высота), касаются ли они чего-нибудь, позиция на карте, часы.
+## 26 входов относительно торса: где ближайший собрат и игрок, своя скорость,
+## где ладони (вперёд/высота), касаются ли они чего-нибудь, позиция на карте, часы,
+## где ближайший предмет, держит ли что-то, касается ли предмета/бота.
 func sense(foe, pl) -> Array:
 	var axes := _fwd_axes()
 	var f: Vector3 = axes[0]
@@ -266,6 +414,18 @@ func sense(foe, pl) -> Array:
 	var l: Vector3 = _palm(0) - c
 	var rr: Vector3 = _palm(1) - c
 	var floor_ref := c.y - TORSO_Y
+	var it := _nearest_item(20.0)
+	var ix := 0.0
+	var iz := 0.0
+	var idist := 1.0
+	if it != null:
+		var di: Vector3 = it.global_position - c
+		idist = clampf(di.length() / 20.0, 0.0, 1.0)
+		di.y = 0.0
+		if di.length_squared() > 0.001:
+			di = di.normalized()
+			ix = r.dot(di)
+			iz = f.dot(di)
 	return [
 		bx, bz, clampf(dbd, 0.0, 20.0) / 20.0,
 		px, pz, clampf(dpd, 0.0, 20.0) / 20.0,
@@ -276,6 +436,8 @@ func sense(foe, pl) -> Array:
 		f.dot(rr), _palm(1).y - floor_ref, 1.0 if _fore[1].get_contact_count() > 0 else 0.0,
 		c.x / ARENA_HALF, c.z / ARENA_HALF,
 		sin(TAU * t / STEP_PERIOD),
+		ix, iz, idist, 1.0 if (_carry[0] != null or _carry[1] != null) else 0.0,
+		1.0 if _touch_item else 0.0, 1.0 if _touch_bot else 0.0,
 	]
 
 
@@ -297,6 +459,10 @@ func _physics_process(dt: float) -> void:
 		_out_s[k] = lerpf(float(_out_s[k]), float(_brain_out[k]), k_s)
 
 	_drive(dt)
+	_touch_update()
+	_pickup_check()
+	_hold_update(dt)
+	_look_update(dt)
 	_punch_check()
 	_pet_check()
 	_penalties(dt)
@@ -319,7 +485,7 @@ func _drive(dt: float) -> void:
 
 	# вестибулярка: торс сам подтягивается в вертикаль (момент ограничен)
 	var up: Vector3 = _torso.global_transform.basis.y.normalized()
-	var corr: Vector3 = Vector3.UP.cross(up)
+	var corr: Vector3 = up.cross(Vector3.UP)
 	var w: Vector3 = _torso.angular_velocity
 	var torque: Vector3 = corr * BAL_KP - Vector3(w.x, 0.0, w.z) * BAL_KD
 	torque = torque.limit_length(BAL_MAX)
@@ -403,6 +569,9 @@ func be_hit(impulse: Vector3, _from) -> void:
 	scared_t = 3.0
 	if net != null:
 		net.reinforce(-0.08)
+	for i in 2:
+		if _carry[i] != null:
+			_drop_item(i)
 
 
 # ============================ аватар ============================
@@ -410,9 +579,14 @@ func be_hit(impulse: Vector3, _from) -> void:
 func _pose() -> void:
 	var s: float = absf(avatar.model.scale.x)
 	var tp := _torso.global_position
-	var yaw: float = _torso.global_transform.basis.get_euler().y
+	var axes := _fwd_axes()
+	var f0: Vector3 = axes[0]
+	var r0: Vector3 = axes[1]
 	var eye := tp + Vector3(0, avatar.EYE.y * s - TORSO_Y, 0)
-	var head := Transform3D(Basis(Vector3.UP, yaw), eye)
+	# голова крутится сама: смотрит на цель (предмет/бота/игрока), а не просто вперёд торса
+	var cp := cos(_head_pitch)
+	var hdir := (f0 * cos(_head_yaw) * cp + r0 * sin(_head_yaw) * cp + Vector3.UP * sin(_head_pitch)).normalized()
+	var head := Transform3D(Basis.looking_at(hdir, Vector3.UP), eye)
 	var hands: Array[Transform3D] = []
 	for i in 2:
 		var f := _fore[i]

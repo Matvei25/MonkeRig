@@ -4,6 +4,7 @@ extends Node3D
 const MIRROR := preload("res://mirror.gd")
 const CHANGER := preload("res://changer.gd")
 const BOTS := preload("res://bots.gd")
+const ITEMS := preload("res://items.gd")
 
 
 func _ready() -> void:
@@ -25,3 +26,8 @@ func _ready() -> void:
 	bots.name = "Bots"
 	bots.count = 12
 	add_child(bots)
+
+	# предметы на полу: бананы, кубики, мячики — их можно брать
+	var items: Node3D = ITEMS.new()
+	items.name = "Items"
+	add_child(items)
