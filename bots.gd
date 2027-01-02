@@ -35,6 +35,7 @@ var _bots: Array = []
 var _round_active := false
 var _pause := 1.0
 var _round_t := 0.0
+var _infect_count := {}   # бот → сколько заразил за раунд
 
 
 func _ready() -> void:
@@ -89,6 +90,7 @@ func _process(dt: float) -> void:
 				continue
 			if inf.get_center().distance_to(v.get_center()) < INFECT_DIST:
 				v.set_infected(true)
+				_infect_count[inf] = int(_infect_count.get(inf, 0)) + 1
 				if inf.net != null:
 					inf.net.reinforce(INFECT_REWARD)
 
@@ -96,6 +98,7 @@ func _process(dt: float) -> void:
 func _start_round() -> void:
 	_round_active = true
 	_round_t = 0.0
+	_infect_count.clear()
 	if _bots.is_empty():
 		return
 	var pick = _bots[_rng.randi() % _bots.size()]
@@ -109,8 +112,40 @@ func _start_round() -> void:
 func _finish_round(alive: Array) -> void:
 	_round_active = false
 	_pause = ROUND_PAUSE
+	var winner = null
 	if alive.size() == 1 and is_instance_valid(alive[0]):
-		var w = alive[0]
-		if w.net != null:
-			w.net.reinforce(WIN_REWARD)
-		w.show_winner()
+		winner = alive[0]
+		if winner.net != null:
+			winner.net.reinforce(WIN_REWARD)
+		winner.show_winner()
+	_evolve(winner)
+
+
+## Отбор: победитель (последний живой) и самая злая вода становятся элитой и
+## передают мозг остальным — скрещивание + мутация. Следующее поколение играет лучше.
+func _evolve(winner) -> void:
+	var elite: Array = []
+	if winner != null:
+		elite.append(winner)
+	var top_water = null
+	var top_k := 0
+	for b in _bots:
+		var k: int = int(_infect_count.get(b, 0))
+		if is_instance_valid(b) and k > top_k:
+			top_k = k
+			top_water = b
+	if top_water != null and not (top_water in elite):
+		elite.append(top_water)
+	if elite.is_empty():
+		return
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	for b in _bots:
+		if not is_instance_valid(b) or b in elite:
+			continue
+		var parent = elite[rng.randi() % elite.size()]
+		if parent.net == null or b.net == null:
+			continue
+		var child = parent.net.recombine(b.net, rng)
+		child.mutate(rng, 0.15, 0.3)
+		b.net = child

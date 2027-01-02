@@ -495,12 +495,12 @@ func _infection_policy(_dt: float) -> void:
 		var dd := d - _task_last_d
 		if infected:
 			if dd < -0.002:
-				net.reinforce(minf(0.003, -dd * 0.02))
+				net.reinforce(minf(0.01, -dd * 0.1))
 		else:
 			if dd > 0.002:
-				net.reinforce(minf(0.003, dd * 0.02))    # уходит от воды — хорошо
+				net.reinforce(minf(0.01, dd * 0.1))     # уходит от воды — хорошо
 			elif dd < -0.002:
-				net.reinforce(-minf(0.002, -dd * 0.01))  # подпустил воду — плохо
+				net.reinforce(-minf(0.005, -dd * 0.05))  # подпустил воду — плохо
 	_task_last_d = d
 
 
@@ -572,6 +572,16 @@ func _task_update(dt: float) -> void:
 				return
 	if _task_t <= 0.0:
 		_new_task()
+
+
+## Кого боятся/догоняют: в заражении — противоположную сторону (вода << живых,
+## живые << воду), иначе просто ближайшего бота.
+func _sense_foe() -> Node3D:
+	if infection_mode:
+		var t: Node3D = _nearest_bot_flag(not infected)
+		if t != null:
+			return t
+	return _nearest_bot()
 
 
 ## Куда смотрит голова: предмет в руке, ближайший предмет, бот или игрок.
@@ -692,7 +702,7 @@ func _physics_process(dt: float) -> void:
 		_pose()
 		return
 
-	_brain_out = net.forward(sense(_nearest_bot(), _get_player()))
+	_brain_out = net.forward(sense(_sense_foe(), _get_player()))
 	var k_s := 1.0 - exp(-OUT_SMOOTH * dt)
 	for k in 5:
 		_out_s[k] = lerpf(float(_out_s[k]), float(_brain_out[k]), k_s)

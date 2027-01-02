@@ -112,7 +112,7 @@ static func load_expanded(path: String, new_sizes: Array):
 	return n
 
 func clone():
-	var n = get_script().new()
+	var n = get_script().new(sizes)
 	n.p = p.duplicate()
 	return n
 
