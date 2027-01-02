@@ -1,8 +1,11 @@
 extends Node3D
 ## Spawns a swarm of NN monke bots (player/nn_monke.gd) around the map:
 ## random fur colours, names and moods.
+## infection = true: режим заражения — один бот «вода» (lava-мех), касается живых и
+## заражает их; последний выживший побеждает и получает награду. Задания при этом выкл.
 
 @export var count := 12
+@export var infection := true
 
 const COLORS := [
 	Color(1, 1, 1), Color(0.95, 0.30, 0.25), Color(1, 0.55, 0.15), Color(1, 0.88, 0.30),
@@ -19,8 +22,19 @@ const OBSTACLES := [
 	[Vector2(0.0, -11.0), 3.5], [Vector2(0.0, 3.4), 1.4], [Vector2(-1.9, -1.2), 1.2],
 ]
 
+# --- режим заражения ---
+const INFECT_DIST := 0.85      # м между торсами — вода касается и заражает
+const ROUND_PAUSE := 5.0       # с между раундами
+const ROUND_IMMUNE := 1.5      # с — после старта раунда заразиться нельзя
+const INFECT_REWARD := 0.2     # награда воде за заражение
+const ROUND_MAX := 45.0        # с — если за это время не всех заразили, раунд просто кончается
+const WIN_REWARD := 0.5        # награда последнему выжившему
 
 var _rng := RandomNumberGenerator.new()
+var _bots: Array = []
+var _round_active := false
+var _pause := 1.0
+var _round_t := 0.0
 
 
 func _ready() -> void:
@@ -31,7 +45,9 @@ func _ready() -> void:
 		b.bot_name = NAMES[i % NAMES.size()]
 		b.fur_color = COLORS[(i * 3 + 1) % COLORS.size()]
 		b.position = _spot()
+		b.infection_mode = infection
 		add_child(b)
+		_bots.append(b)
 
 
 func _spot() -> Vector3:
@@ -47,3 +63,54 @@ func _spot() -> Vector3:
 		if ok:
 			return p
 	return Vector3(_rng.randf_range(-8, 8), 0.1, _rng.randf_range(-8, 4))
+
+
+func _process(dt: float) -> void:
+	if not infection:
+		return
+	if not _round_active:
+		_pause -= dt
+		if _pause <= 0.0:
+			_start_round()
+		return
+	_round_t += dt
+	var alive: Array = []
+	for b in _bots:
+		if is_instance_valid(b) and not b.infected:
+			alive.append(b)
+	if alive.size() <= 1 or _round_t > ROUND_MAX:
+		_finish_round(alive)
+		return
+	for inf in _bots:
+		if not is_instance_valid(inf) or not inf.infected:
+			continue
+		for v in alive:
+			if not is_instance_valid(v) or v.infected or v.immune_t > 0.0:
+				continue
+			if inf.get_center().distance_to(v.get_center()) < INFECT_DIST:
+				v.set_infected(true)
+				if inf.net != null:
+					inf.net.reinforce(INFECT_REWARD)
+
+
+func _start_round() -> void:
+	_round_active = true
+	_round_t = 0.0
+	if _bots.is_empty():
+		return
+	var pick = _bots[_rng.randi() % _bots.size()]
+	for b in _bots:
+		if not is_instance_valid(b):
+			continue
+		b.set_immune(ROUND_IMMUNE if b != pick else 0.0)
+		b.set_infected(b == pick)
+
+
+func _finish_round(alive: Array) -> void:
+	_round_active = false
+	_pause = ROUND_PAUSE
+	if alive.size() == 1 and is_instance_valid(alive[0]):
+		var w = alive[0]
+		if w.net != null:
+			w.net.reinforce(WIN_REWARD)
+		w.show_winner()

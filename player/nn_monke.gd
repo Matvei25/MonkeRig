@@ -68,6 +68,11 @@ const DROP_ZONES := [
 
 @export var bot_name := "Нейро-монки"
 @export var fur_color := Color(0.55, 0.72, 1.0)
+@export var infection_mode := false   # режим заражения (управляет bots.gd)
+
+var infected := false                # этот бот — «вода»
+var immune_t := 0.0                  # с — ещё не может заразиться (после старта раунда)
+var _winner := false
 
 var net: RefCounted
 var avatar: MonkeAvatar
@@ -423,6 +428,9 @@ func _task_label_update() -> void:
 		l.outline_modulate = Color(0, 0, 0, 0.85)
 		add_child(l)
 		_task_label = l
+	if infection_mode:
+		_task_label.text = "ПОБЕДИТЕЛЬ!" if _winner else ("ВОДА 💧" if infected else "жив")
+		return
 	var text := "задание: гулять"
 	match String(task.get("kind", "")):
 		"fetch":
@@ -439,7 +447,67 @@ func _task_label_update() -> void:
 	_task_label.text = text
 
 
+# ============================ заражение ============================
+
+## Вода/живой: перекрасить мех в лаву и обновить метку.
+func set_infected(on: bool) -> void:
+	_winner = false
+	_task_last_d = -1.0
+	if on != infected:
+		infected = on
+		if avatar != null:
+			avatar.set_infected(on)
+	_task_label_update()
+
+
+func set_immune(t: float) -> void:
+	immune_t = t
+
+
+func show_winner() -> void:
+	_winner = true
+	_task_label_update()
+
+
+func _nearest_bot_flag(want_infected: bool, max_d := 30.0) -> Node3D:
+	var best: Node3D = null
+	var best_d := max_d
+	for b in get_tree().get_nodes_in_group("bot"):
+		if b == self or not is_instance_valid(b):
+			continue
+		if b.infected != want_infected:
+			continue
+		var d: float = b.get_center().distance_to(_torso.global_position)
+		if d < best_d:
+			best_d = d
+			best = b
+	return best
+
+
+## Вода тянется к живым (награда за приближение), живые убегают от воды.
+func _infection_policy(_dt: float) -> void:
+	var tgt: Node3D = _nearest_bot_flag(not infected)
+	if tgt == null:
+		_task_last_d = -1.0
+		return
+	var d: float = tgt.get_center().distance_to(_torso.global_position)
+	if _task_last_d >= 0.0:
+		var dd := d - _task_last_d
+		if infected:
+			if dd < -0.002:
+				net.reinforce(minf(0.003, -dd * 0.02))
+		else:
+			if dd > 0.002:
+				net.reinforce(minf(0.003, dd * 0.02))    # уходит от воды — хорошо
+			elif dd < -0.002:
+				net.reinforce(-minf(0.002, -dd * 0.01))  # подпустил воду — плохо
+	_task_last_d = d
+
+
 func _task_update(dt: float) -> void:
+	if infection_mode:
+		_infection_policy(dt)
+		return
 	if task.is_empty():
 		_new_task()
 		return
@@ -617,6 +685,8 @@ func _physics_process(dt: float) -> void:
 	_hit_cd -= dt
 	if scared_t > 0.0:
 		scared_t -= dt
+	if immune_t > 0.0:
+		immune_t -= dt
 
 	if _held[0] != null or _held[1] != null:
 		_pose()

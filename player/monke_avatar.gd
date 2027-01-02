@@ -52,9 +52,20 @@ func _ready() -> void:
 
 const FUR_TINT := preload("res://player/fur_tint.gdshader")
 const SKIN_MASK := preload("res://assets/models/monke_skin_mask.png")
+const LAVA := preload("res://assets/models/lavasmall.png")
 
 
 var _tag: Label3D
+var _infected := false
+
+
+## Infection mode: the whole monke turns into lava.
+func set_infected(on: bool) -> void:
+	if on == _infected:
+		return
+	_infected = on
+	if is_node_ready():
+		_flat_look()
 
 
 ## Change the fur colour at runtime (changer station). Face and belly stay natural.
@@ -96,12 +107,14 @@ func _flat_look() -> void:
 			var m := mi.mesh.surface_get_material(s) as BaseMaterial3D
 			if m == null:
 				continue
-			if fur_color != Color.WHITE and m.albedo_texture != null:
+			if (fur_color != Color.WHITE or _infected) and m.albedo_texture != null:
 				var sh := ShaderMaterial.new()
 				sh.shader = FUR_TINT
 				sh.set_shader_parameter("albedo_tex", m.albedo_texture)
 				sh.set_shader_parameter("skin_mask", SKIN_MASK)
+				sh.set_shader_parameter("lava_tex", LAVA)
 				sh.set_shader_parameter("tint", fur_color)
+				sh.set_shader_parameter("infected", 1.0 if _infected else 0.0)
 				mi.set_surface_override_material(s, sh)
 				continue
 			var c := m.duplicate() as BaseMaterial3D
